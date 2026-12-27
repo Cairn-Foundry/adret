@@ -1,6 +1,6 @@
 # Adret
 
-A design system for GPUI applications: tokens, light, fonts, 65 icons and 39 components. Dark and
+A design system for GPUI applications: tokens, light, fonts, 65 icons and 75 components. Dark and
 light themes, smoked or opaque chrome, and a light in the colour of your brand.
 
 ## Use it
@@ -90,6 +90,7 @@ let config = Config::new()
 | Colours | `Config::colors`, over any colour of `Theme` |
 | Words | `Labels`. The words in braces are replaced, in any order |
 | Fonts | `Fonts`: an installed family, or your files |
+| Calendars | `Config::week_start(Weekday::Sunday)`. The months, the days and the date format are in `Labels` |
 | Icons | `IconName::custom(include_bytes!("rocket.svg"), None)`, accepted wherever an icon is |
 
 While the application runs, `Theme::set_light`, `Theme::set_mode`, `Theme::set_glass` and
@@ -106,36 +107,48 @@ Sizes, spacing and radii are constants: they are what makes the applications loo
 - Pass `.on_glass()` to the controls placed on the title bar, the sidebar or a floating surface.
 - `cx.listener` fits the callbacks that receive a click. Use `cx.processor` for the ones that
   receive a value, such as `on_change`, `on_select` or `on_move`.
-- `TextInput`, `Select`, `Combobox` and `CommandPalette` are entities: keep them in the view, and
-  subscribe to their events. The other components are rebuilt at each render from your state.
+- `TextInput`, `InlineEdit`, `Select`, `Combobox`, `DatePicker`, `ColorPicker`, `ShortcutRecorder`
+  and `CommandPalette` are entities: keep them in the view, and subscribe to their events. The
+  other components are rebuilt at each render from your state.
 
 ## Components
 
 | Module | Components |
 |---|---|
-| `button` | `Button`, `IconButton`, `ButtonGroup` |
-| `text_input` | `TextInput` (line, area, search), `Field` |
-| `select` | `Select`, `Combobox` |
-| `choice` | `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl` |
-| `navigation` | `Tabs`, `NavItem`, `NavSection`, `Sidebar` |
+| `button`, `copy_button`, `link` | `Button`, `IconButton`, `ButtonGroup` (also a split button), `CopyButton`, `Link` |
+| `text_input` | `TextInput` (line, area, search, password, number, message), `Field` |
+| `inline_edit`, `shortcut_recorder` | `InlineEdit`, `ShortcutRecorder` |
+| `date_picker`, `color_picker` | `DatePicker`, `ColorPicker` |
+| `select` | `Select`, `Combobox` (one or several options) |
+| `choice`, `chips` | `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl`, `ToggleChips` |
+| `navigation`, `tab_strip` | `Tabs`, `NavItem`, `NavSection`, `Sidebar`, `TabStrip` |
 | `window` | `Shell`, `TitleBar`, `ViewHeader`, `Toolbar`, `StatusBar`, `SearchTrigger`, `Tally` |
+| `settings`, `collapsible`, `split` | `SettingGroup`, `SettingRow`, `Collapsible`, `SplitView` |
 | `label` | `Badge`, `Tag`, `Avatar` |
-| `status` | `StageMark`, `StepCount`, `Loader`, `StatusDot`, `Progress` |
+| `status`, `banner` | `StageMark`, `StepCount`, `Loader`, `StatusDot`, `Progress`, `Banner` |
+| `stats` | `StatTile`, `RankedBars` |
 | `key_caps`, `tooltip` | `KeyCaps`, `Tooltip` |
 | `menu` | `DropdownMenu`, `ContextMenu`, `Popover` |
 | `dialog`, `toast` | `Dialog`, `SidePanel`, `Properties`, `Toast` |
 | `palette` | `CommandPalette` |
-| `card`, `list` | `Card`, `BoardColumn`, `List`, `ListRow`, `DataTable` |
-| `skeleton` | `EmptyState`, `SkeletonRows` |
+| `card`, `list` | `Card`, `BoardColumn`, `List`, `VirtualList`, `ListRow`, `DataTable` |
+| `tree`, `reorder` | `Tree`, `ReorderableList` |
+| `skeleton` | `EmptyState`, `Skeleton`, `SkeletonRows` |
+| `chat`, `comment` | `ChatMessage`, `Composer`, `Comment`, `CommentThread` |
 | `agent`, `code` | `Route`, `ApprovalRequest`, `ToolCalls`, `CodeBlock` |
+| `markdown` | `Markdown`, with the `markdown` feature |
+
+`Markdown` needs a parser, so it is optional:
+`adret = { git = "<repository-url>", features = ["markdown"] }`. By default, its links only open web
+and mail addresses.
 
 ## Work on it
 
 ```sh
-cargo run --example gallery                       # every component in a window
-cargo run --example gallery -- --snapshot <dir>   # every page as a PNG, without a window
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo run --example gallery --all-features                       # every component in a window
+cargo run --example gallery --all-features -- --snapshot <dir>   # every page as a PNG, without a window
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 `design/tokens.json` is the reference for the values. `tests/tokens.rs` fails when the code and
@@ -145,8 +158,13 @@ that file differ: change both. The rules for contributors are in `AGENTS.md`.
 
 - GPUI cannot blur what is behind an element of the same window. Floating surfaces are therefore
   opaque, with the `solid-float` token.
-- `CodeBlock` colours the spans it is given. It does not parse code.
-- `List` and `DataTable` render all their rows: they suit hundreds of rows, not tens of thousands.
+- `CodeBlock` colours the spans it is given. It does not parse code. `Markdown::highlight` takes
+  your highlighter.
+- `List` and `DataTable::row` render all their rows. For thousands of them, use `VirtualList` and
+  `DataTable::lazy_rows`.
+- The text of `Markdown` cannot be selected, and its images are shown by their description. The
+  embedded interface font has no italic: give one with `Fonts` to see the emphasis.
+- `DatePicker` does not know the current day: give it with `DatePicker::today`.
 - Tooltips open under the pointer only, not on keyboard focus.
 - The layout is not mirrored for languages written from right to left.
 - The window buttons and resize edges drawn on Linux and Windows have not been tried there.

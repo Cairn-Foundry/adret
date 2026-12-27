@@ -83,8 +83,9 @@ Before handing a change over:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run --example gallery -- --snapshot <dir>
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo run --example gallery --all-features -- --snapshot <dir>
 ```
 
 Say what was not checked, such as a platform that was not tried.

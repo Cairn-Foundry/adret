@@ -8,7 +8,7 @@ pub(crate) fn step(
     axis: Axis,
     current: Option<usize>,
     len: usize,
-    is_available: impl Fn(usize) -> bool,
+    mut is_available: impl FnMut(usize) -> bool,
 ) -> Option<usize> {
     let (backward, forward) = match axis {
         Axis::Horizontal => ("left", "right"),

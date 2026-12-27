@@ -44,6 +44,7 @@ pub struct Command {
     reference: Option<SharedString>,
     note: Option<SharedString>,
     keys: Option<KeyCaps>,
+    checked: Option<bool>,
     on_select: Handler,
 }
 
@@ -59,8 +60,16 @@ impl Command {
             reference: None,
             note: None,
             keys: None,
+            checked: None,
             on_select: Rc::new(on_select),
         }
+    }
+
+    /// Make it an option that is turned on and off. The palette stays open, to choose several.
+    #[must_use]
+    pub fn checkable(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
+        self
     }
 
     /// Show the stage it reached instead of the icon.
@@ -153,6 +162,7 @@ impl CommandPalette {
                 TextInput::new(placeholder.clone(), cx)
                     .placeholder(placeholder)
                     .bare()
+                    .on_glass()
             });
             let events = cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Changed {
@@ -212,16 +222,28 @@ impl CommandPalette {
 
     fn run(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        let handler = self
-            .results(&query)
-            .into_iter()
-            .flat_map(|(_, commands)| commands)
-            .nth(index)
-            .map(|command| command.on_select.clone());
-        if let Some(handler) = handler {
+        let command = self
+            .groups
+            .iter_mut()
+            .flat_map(|group| {
+                let matches = group.commands.iter_mut();
+                matches
+                    .filter(|command| command.matches(&query))
+                    .take(MAX_RESULTS_PER_GROUP)
+            })
+            .nth(index);
+        let Some(command) = command else {
+            return;
+        };
+        let handler = command.on_select.clone();
+        if let Some(is_checked) = &mut command.checked {
+            *is_checked = !*is_checked;
+            self.lit = index;
+            cx.notify();
+        } else {
             self.dismiss(window, cx);
-            window.defer(cx, move |window, cx| handler(window, cx));
         }
+        window.defer(cx, move |window, cx| handler(window, cx));
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -266,6 +288,9 @@ impl CommandPalette {
             .role(Role::ListBoxOption)
             .aria_label(command.label.clone())
             .aria_selected(is_lit)
+            .when_some(command.checked, |row, is_checked| {
+                row.aria_toggled(is_checked.into())
+            })
             .flex()
             .flex_none()
             .items_center()
@@ -311,7 +336,10 @@ impl CommandPalette {
                             div().text_data().child(highlighted(reference, query))
                         }),
                     )
-                    .children(command.keys.clone()),
+                    .children(command.keys.clone())
+                    .when(command.checked == Some(true), |end| {
+                        end.child(Icon::new(IconName::Check))
+                    }),
             )
             .into_any_element()
     }

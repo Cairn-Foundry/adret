@@ -6,7 +6,13 @@ use gpui::{
 };
 
 use crate::{
-    components::{ClickHandler, key_caps::KeyCaps, status::Loader, tooltip::Tooltip},
+    components::{
+        ClickHandler,
+        key_caps::KeyCaps,
+        menu::{DropdownMenu, Trigger},
+        status::Loader,
+        tooltip::Tooltip,
+    },
     icon::{Icon, IconName},
     metrics::{motion, radius, size, space},
     surface::{FocusRing, inner_line},
@@ -437,6 +443,14 @@ impl RenderOnce for IconButton {
 pub enum GroupedButton {
     Text(Button),
     Icon(IconButton),
+    /// Next to an action, the menu of its variants: a split button.
+    Menu(DropdownMenu),
+}
+
+impl From<DropdownMenu> for GroupedButton {
+    fn from(menu: DropdownMenu) -> Self {
+        Self::Menu(menu)
+    }
 }
 
 impl From<Button> for GroupedButton {
@@ -490,14 +504,24 @@ impl RenderOnce for ButtonGroup {
                     _ if index == last => Position::Last,
                     _ => Position::Middle,
                 };
+                let place = |frame: &mut ButtonFrame| {
+                    frame.position = position;
+                    frame.variant
+                };
                 let (variant, element): (ButtonVariant, AnyElement) = match button {
                     GroupedButton::Text(mut button) => {
-                        button.frame.position = position;
-                        (button.frame.variant, button.into_any_element())
+                        (place(&mut button.frame), button.into_any_element())
                     }
                     GroupedButton::Icon(mut button) => {
-                        button.frame.position = position;
-                        (button.frame.variant, button.into_any_element())
+                        (place(&mut button.frame), button.into_any_element())
+                    }
+                    GroupedButton::Menu(mut menu) => {
+                        let variant = match menu.trigger_mut() {
+                            Trigger::Button(button) => place(&mut button.frame),
+                            Trigger::Icon(button) => place(&mut button.frame),
+                            Trigger::Element(..) => ButtonVariant::default(),
+                        };
+                        (variant, menu.into_any_element())
                     }
                 };
                 // Outlined neighbours overlap so that they share one line.

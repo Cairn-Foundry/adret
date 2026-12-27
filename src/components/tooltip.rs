@@ -14,6 +14,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Tooltip {
     label: SharedString,
+    description: Option<SharedString>,
     keys: Option<KeyCaps>,
 }
 
@@ -21,8 +22,16 @@ impl Tooltip {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            description: None,
             keys: None,
         }
+    }
+
+    /// A sentence or two under the label, on several lines if needed.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
     }
 
     #[must_use]
@@ -39,17 +48,30 @@ impl Tooltip {
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         div()
             .flex()
-            .items_center()
-            .gap(space::S2)
-            .h(px(26.))
+            .flex_col()
             .px(space::S2)
             .text_note()
-            .whitespace_nowrap()
-            .floating(cx.theme())
+            .floating(theme)
             .rounded(radius::CONTROL)
-            .child(self.label.clone())
-            .children(self.keys.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S2)
+                    .h(px(26.))
+                    .whitespace_nowrap()
+                    .child(self.label.clone())
+                    .children(self.keys.clone()),
+            )
+            .children(self.description.clone().map(|description| {
+                div()
+                    .w(px(240.))
+                    .pb(space::S2)
+                    .text_color(theme.glass.ink_mid)
+                    .child(description)
+            }))
     }
 }

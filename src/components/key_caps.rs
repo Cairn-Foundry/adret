@@ -1,6 +1,6 @@
 //! A shortcut, written with the keys of the current platform.
 
-use gpui::{App, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px};
+use gpui::{App, IntoElement, Keystroke, RenderOnce, SharedString, Window, div, prelude::*, px};
 
 use crate::{
     labels::Labels,
@@ -25,13 +25,41 @@ pub const MODIFIER: &str = if cfg!(target_os = "macos") {
     CONTROL
 };
 
+/// Shown with [`Labels::key_shift`], [`Labels::key_alt`], [`Labels::key_system`] and
+/// [`Labels::key_space`].
+const SHIFT: &str = "Shift";
+const ALT: &str = "Alt";
+const SYSTEM: &str = "Super";
+const SPACE: &str = "Space";
+
 /// The name of a key on the keyboards of the current language.
 fn printed(key: SharedString, labels: &Labels) -> SharedString {
     match key.as_ref() {
         ESCAPE => labels.key_escape.clone(),
         DELETE => labels.key_delete.clone(),
         CONTROL => labels.key_control.clone(),
+        SHIFT => labels.key_shift.clone(),
+        ALT => labels.key_alt.clone(),
+        SYSTEM => labels.key_system.clone(),
+        SPACE => labels.key_space.clone(),
         _ => key,
+    }
+}
+
+/// The sign of a key named by GPUI.
+fn key_sign(key: &str) -> SharedString {
+    match key {
+        "enter" => ENTER.into(),
+        "up" => UP.into(),
+        "down" => DOWN.into(),
+        "left" => "\u{2190}".into(),
+        "right" => "\u{2192}".into(),
+        "tab" => "\u{21e5}".into(),
+        "backspace" => "\u{232b}".into(),
+        "escape" => ESCAPE.into(),
+        "delete" => DELETE.into(),
+        "space" => SPACE.into(),
+        key => key.to_uppercase().into(),
     }
 }
 
@@ -52,6 +80,25 @@ impl KeyCaps {
     pub fn chord(key: impl Into<SharedString>) -> Self {
         Self {
             keys: vec![MODIFIER.into(), key.into()],
+        }
+    }
+
+    /// The keys of a shortcut, in the usual order of the platform.
+    #[must_use]
+    pub fn from_keystroke(keystroke: &Keystroke) -> Self {
+        let signs = if cfg!(target_os = "macos") {
+            ["\u{2303}", "\u{2325}", "\u{21e7}", "\u{2318}"]
+        } else {
+            [CONTROL, ALT, SHIFT, SYSTEM]
+        };
+        let held = &keystroke.modifiers;
+        let modifiers = [held.control, held.alt, held.shift, held.platform]
+            .into_iter()
+            .zip(signs)
+            .filter(|(is_held, _)| *is_held)
+            .map(|(_, sign)| sign.into());
+        Self {
+            keys: modifiers.chain([key_sign(&keystroke.key)]).collect(),
         }
     }
 }

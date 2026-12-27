@@ -12,9 +12,15 @@ use crate::{Gallery, pages::Page};
 
 const WIDTH: f32 = 1240.;
 const HEIGHT: f32 = 820.;
+/// For the pages that scroll at the usual height.
+const TALL_HEIGHT: f32 = 1160.;
 
 /// What a click opens, and where to click in a window of the size above.
-const CLICKS: [(&str, Page, Point<Pixels>); 7] = [
+const CLICKS: [(&str, Page, Point<Pixels>); 11] = [
+    ("calendar", Page::Fields, point(px(988.), px(212.))),
+    ("inline-edit", Page::Fields, point(px(340.), px(697.))),
+    ("split-button", Page::Figures, point(px(823.), px(373.))),
+    ("person", Page::Figures, point(px(769.), px(448.))),
     ("palette", Page::Board, point(px(627.), px(22.))),
     ("menu", Page::Floating, point(px(308.), px(222.))),
     ("popover", Page::Floating, point(px(320.), px(304.))),
@@ -24,16 +30,17 @@ const CLICKS: [(&str, Page, Point<Pixels>); 7] = [
     ("select", Page::Inputs, point(px(987.), px(212.))),
 ];
 
-pub fn render_all(directory: &Path) -> Result<(), Box<dyn Error>> {
+/// Render the files whose name contains `filter`, such as `dark` or `board`.
+pub fn render_all(directory: &Path, filter: &str) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(directory)?;
     for mode in [Mode::Dark, Mode::Light] {
-        for page in Page::ALL {
-            let name = format!("{}-{mode:?}.png", page.title()).to_lowercase();
-            render(page, mode, None, &directory.join(name))?;
-        }
-        for (name, page, position) in CLICKS {
-            let name = format!("open-{name}-{mode:?}.png").to_lowercase();
-            render(page, mode, Some(position), &directory.join(name))?;
+        let pages = Page::ALL.map(|page| (page.title().to_owned(), page, None));
+        let clicks = CLICKS.map(|(name, page, at)| (format!("open-{name}"), page, Some(at)));
+        for (name, page, click) in pages.into_iter().chain(clicks) {
+            let name = format!("{name}-{mode:?}.png").to_lowercase();
+            if name.contains(filter) {
+                render(page, mode, click, &directory.join(name))?;
+            }
         }
     }
     Ok(())
@@ -57,7 +64,11 @@ fn render(
         gpui_platform::current_headless_renderer()
     });
     cx.update(|cx| adret::init(cx, Config::new().light(light).mode(mode)))?;
-    let window = cx.open_window(gpui_size(px(WIDTH), px(HEIGHT)), |window, cx| {
+    let height = match page {
+        Page::Collections | Page::Conversation => TALL_HEIGHT,
+        _ => HEIGHT,
+    };
+    let window = cx.open_window(gpui_size(px(WIDTH), px(height)), |window, cx| {
         cx.new(|cx| Gallery::new(page, window, cx))
     })?;
     cx.run_until_parked();

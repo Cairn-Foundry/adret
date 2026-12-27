@@ -303,10 +303,15 @@ pub enum ProgressState {
 enum Amount {
     Ratio(f32),
     Count { done: usize, total: usize },
+    Unknown,
 }
 
 /// Above this many items, counted progress falls back to a continuous bar.
 const MAX_CELLS: usize = 30;
+
+/// The cells of a progress without an amount, and how many of them are lit.
+const UNKNOWN_CELLS: usize = 12;
+const LIT_CELLS: usize = 3;
 
 /// An amount: a bar, or one cell per item under thirty items.
 #[derive(IntoElement)]
@@ -337,6 +342,15 @@ impl Progress {
         }
     }
 
+    /// Work whose length is unknown: a few lit cells advance step by step.
+    pub fn indeterminate(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            amount: Amount::Unknown,
+            state: ProgressState::default(),
+        }
+    }
+
     #[must_use]
     pub fn state(mut self, state: ProgressState) -> Self {
         self.state = state;
@@ -361,29 +375,52 @@ impl RenderOnce for Progress {
                 .bg(track)
                 .child(div().h_full().w(relative(ratio)).rounded(px(1.)).bg(fill))
         };
+        let cells = move |total: usize, is_filled: &dyn Fn(usize) -> bool| {
+            div()
+                .flex()
+                .gap(space::HALF)
+                .h(px(6.))
+                .children((0..total).map(|index| {
+                    div()
+                        .flex_1()
+                        .rounded(px(1.))
+                        .bg(if is_filled(index) { fill } else { track })
+                }))
+        };
         let (value, bar) = match self.amount {
             Amount::Ratio(ratio) => {
                 let value = format!("{:.0}", ratio * 100.);
                 let percent = fill_in(&Labels::get(cx).percent, &[("value", &value)]);
-                (percent, bar(ratio))
+                (Some(percent), bar(ratio).into_any_element())
             }
             Amount::Count { done, total } => (
-                format!("{done}/{total}").into(),
+                Some(format!("{done}/{total}").into()),
                 if (1..MAX_CELLS).contains(&total) {
-                    div()
-                        .flex()
-                        .gap(space::HALF)
-                        .h(px(6.))
-                        .children((0..total).map(|index| {
-                            div().flex_1().rounded(px(1.)).bg(if index < done {
-                                fill
-                            } else {
-                                track
-                            })
-                        }))
+                    cells(total, &|index| index < done).into_any_element()
                 } else {
-                    bar(done as f32 / total.max(1) as f32)
+                    bar(done as f32 / total.max(1) as f32).into_any_element()
                 },
+            ),
+            Amount::Unknown if self.state != ProgressState::Running => {
+                (None, bar(1.).into_any_element())
+            }
+            Amount::Unknown => (
+                None,
+                div()
+                    .with_animation(
+                        "progress",
+                        Animation::new(motion::BEAT)
+                            .repeat_synced()
+                            .with_steps(UNKNOWN_CELLS),
+                        move |element, phase| {
+                            let first = (phase * UNKNOWN_CELLS as f32).round() as usize;
+                            element.child(cells(UNKNOWN_CELLS, &|index| {
+                                (index + UNKNOWN_CELLS - first % UNKNOWN_CELLS) % UNKNOWN_CELLS
+                                    < LIT_CELLS
+                            }))
+                        },
+                    )
+                    .into_any_element(),
             ),
         };
         div()
@@ -398,7 +435,7 @@ impl RenderOnce for Progress {
                     .flex()
                     .justify_between()
                     .child(self.label)
-                    .child(div().text_data().child(value)),
+                    .children(value.map(|value: SharedString| div().text_data().child(value))),
             )
             .child(bar)
     }

@@ -38,6 +38,43 @@ pub struct Labels {
     pub add_to: SharedString,
     /// Has `{value}`, a whole number.
     pub percent: SharedString,
+    pub copy: SharedString,
+    /// Takes the place of [`Labels::copy`] for a moment.
+    pub copied: SharedString,
+    /// Button that starts an inline edit. Has `{name}`.
+    pub edit: SharedString,
+    /// Grip that moves a row. Has `{name}`.
+    pub reorder: SharedString,
+    pub show_password: SharedString,
+    pub hide_password: SharedString,
+    pub send: SharedString,
+    pub stop: SharedString,
+
+    /// Button that closes a tab. Has `{name}`.
+    pub close_tab: SharedString,
+    pub new_tab: SharedString,
+    pub tab_unsaved: SharedString,
+    pub tab_attention: SharedString,
+
+    pub custom_color: SharedString,
+    pub invalid_color: SharedString,
+
+    pub today: SharedString,
+    pub previous_month: SharedString,
+    pub next_month: SharedString,
+    /// Has `{day}`, `{month}` and `{year}`.
+    pub date: SharedString,
+    /// The title of a calendar. Has `{month}` and `{year}`.
+    pub month_year: SharedString,
+    /// From January to December.
+    pub months: [SharedString; 12],
+    /// From Monday to Sunday, in two or three letters.
+    pub weekdays: [SharedString; 7],
+
+    /// A shortcut that has no keys yet.
+    pub shortcut_none: SharedString,
+    /// A shortcut that waits for its keys.
+    pub shortcut_recording: SharedString,
 
     pub command_palette: SharedString,
     /// The palette found nothing. Has `{query}`.
@@ -61,6 +98,11 @@ pub struct Labels {
     pub key_escape: SharedString,
     pub key_delete: SharedString,
     pub key_control: SharedString,
+    /// Shift, Alt and the system key have a sign on macOS, and these names elsewhere.
+    pub key_shift: SharedString,
+    pub key_alt: SharedString,
+    pub key_system: SharedString,
+    pub key_space: SharedString,
 }
 
 impl Default for Labels {
@@ -79,6 +121,43 @@ impl Default for Labels {
             remove: "Remove {name}".into(),
             add_to: "Add to {name}".into(),
             percent: "{value}%".into(),
+            copy: "Copy".into(),
+            copied: "Copied".into(),
+            edit: "Edit {name}".into(),
+            reorder: "Move {name}".into(),
+            show_password: "Show the password".into(),
+            hide_password: "Hide the password".into(),
+            send: "Send".into(),
+            stop: "Stop".into(),
+            close_tab: "Close {name}".into(),
+            new_tab: "New tab".into(),
+            tab_unsaved: "Unsaved".into(),
+            tab_attention: "Needs attention".into(),
+            custom_color: "Custom color".into(),
+            invalid_color: "Write the color as #RRGGBB.".into(),
+            today: "Today".into(),
+            previous_month: "Previous month".into(),
+            next_month: "Next month".into(),
+            date: "{month} {day}, {year}".into(),
+            month_year: "{month} {year}".into(),
+            months: [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ]
+            .map(Into::into),
+            weekdays: ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(Into::into),
+            shortcut_none: "No shortcut".into(),
+            shortcut_recording: "Press the keys".into(),
             command_palette: "Command palette".into(),
             no_match: "Nothing matches \"{query}\".".into(),
             palette_move: "Move".into(),
@@ -93,6 +172,10 @@ impl Default for Labels {
             key_escape: "Esc".into(),
             key_delete: "Del".into(),
             key_control: "Ctrl".into(),
+            key_shift: "Shift".into(),
+            key_alt: "Alt".into(),
+            key_system: "Super".into(),
+            key_space: "Space".into(),
         }
     }
 }

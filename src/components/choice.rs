@@ -133,12 +133,25 @@ macro_rules! choice_builders {
     };
 }
 
+macro_rules! label_builder {
+    () => {
+        /// Do not write the label, when it is already next to the control, as in a setting row.
+        /// Assistive technology still reads it.
+        #[must_use]
+        pub fn without_label(mut self) -> Self {
+            self.is_label_hidden = true;
+            self
+        }
+    };
+}
+
 /// Independent choices, or an explicit agreement.
 #[derive(IntoElement)]
 pub struct Checkbox {
     id: ElementId,
     label: SharedString,
     state: Toggled,
+    is_label_hidden: bool,
     is_disabled: bool,
     is_invalid: bool,
     is_on_glass: bool,
@@ -155,6 +168,7 @@ impl Checkbox {
             } else {
                 Toggled::False
             },
+            is_label_hidden: false,
             is_disabled: false,
             is_invalid: false,
             is_on_glass: false,
@@ -177,6 +191,7 @@ impl Checkbox {
     }
 
     choice_builders!();
+    label_builder!();
 }
 
 impl RenderOnce for Checkbox {
@@ -215,7 +230,7 @@ impl RenderOnce for Checkbox {
                         Toggled::Mixed => cell.child(div().w(px(8.)).h(px(2.)).bg(mark.ink)),
                     }),
             )
-            .child(self.label)
+            .when(!self.is_label_hidden, |row| row.child(self.label))
     }
 }
 
@@ -226,6 +241,7 @@ pub struct Switch {
     label: SharedString,
     is_on: bool,
     is_loading: bool,
+    is_label_hidden: bool,
     is_disabled: bool,
     is_invalid: bool,
     is_on_glass: bool,
@@ -239,6 +255,7 @@ impl Switch {
             label: label.into(),
             is_on: on,
             is_loading: false,
+            is_label_hidden: false,
             is_disabled: false,
             is_invalid: false,
             is_on_glass: false,
@@ -261,6 +278,7 @@ impl Switch {
     }
 
     choice_builders!();
+    label_builder!();
 }
 
 impl RenderOnce for Switch {
@@ -299,7 +317,7 @@ impl RenderOnce for Switch {
                     .when(self.is_on, |track| track.justify_end())
                     .child(div().size(px(10.)).rounded(radius::MARK).bg(mark.ink)),
             )
-            .child(self.label)
+            .when(!self.is_label_hidden, |row| row.child(self.label))
             .when(self.is_loading, |row| {
                 row.child(Loader::new().color(loader_ink))
             })

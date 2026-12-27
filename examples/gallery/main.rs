@@ -2,8 +2,10 @@
 //!
 //! `cargo run --example gallery` opens the window.
 //! `cargo run --example gallery -- --snapshot <dir>` renders each page to a PNG instead.
+//! A word after the directory only renders the files that have it in their name, such as `dark`.
 
 mod pages;
+mod samples;
 mod snapshot;
 
 use adret::prelude::*;
@@ -174,7 +176,9 @@ fn main() {
     let mut arguments = std::env::args().skip(1);
     if arguments.next().as_deref() == Some("--snapshot") {
         let directory = arguments.next().expect("--snapshot takes a directory");
-        snapshot::render_all(directory.as_ref()).expect("the snapshots could not be rendered");
+        let filter = arguments.next().unwrap_or_default();
+        snapshot::render_all(directory.as_ref(), &filter)
+            .expect("the snapshots could not be rendered");
         return;
     }
     gpui_platform::application().run(|cx: &mut App| {

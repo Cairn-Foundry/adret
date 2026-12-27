@@ -3,10 +3,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Axis, ClickEvent, Context, CursorStyle, DismissEvent, Div, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, Pixels, Point,
-    RenderOnce, Role, SharedString, Stateful, Subscription, Window, anchored, deferred, div,
-    prelude::*, px,
+    AnyElement, App, Axis, Bounds, ClickEvent, Context, CursorStyle, DismissEvent, Div, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, RenderOnce, Role, SharedString, Stateful, Subscription,
+    WeakEntity, Window, anchored, canvas, deferred, div, prelude::*, px,
 };
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     },
     icon::{Icon, IconName},
     metrics::{radius, size, space},
-    surface::SurfaceStyles,
+    surface::{FocusRing, SurfaceStyles},
     theme::{ActiveTheme, Theme},
     typography::TextStyles,
 };
@@ -39,7 +39,9 @@ pub struct MenuItem {
     note: Option<SharedString>,
     is_checked: bool,
     is_disabled: bool,
+    keeps_open: bool,
     on_select: Option<Handler>,
+    submenu: Option<EntriesBuilder>,
 }
 
 impl MenuItem {
@@ -51,7 +53,9 @@ impl MenuItem {
             note: None,
             is_checked: false,
             is_disabled: false,
+            keeps_open: false,
             on_select: None,
+            submenu: None,
         }
     }
 
@@ -89,6 +93,25 @@ impl MenuItem {
     #[must_use]
     pub fn on_select(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
+        self
+    }
+
+    /// Stay open after a choice, for options that are checked one after the other.
+    ///
+    /// The entries are then built again, to show the new state.
+    #[must_use]
+    pub fn keeps_open(mut self) -> Self {
+        self.keeps_open = true;
+        self
+    }
+
+    /// Open another menu instead of running an action. One level is enough for most menus.
+    #[must_use]
+    pub fn submenu(
+        mut self,
+        entries: impl Fn(&mut Window, &mut App) -> Vec<MenuEntry> + 'static,
+    ) -> Self {
+        self.submenu = Some(Rc::new(entries));
         self
     }
 }
@@ -169,11 +192,35 @@ pub(crate) fn layer_below(content: impl IntoElement) -> impl IntoElement {
     )
 }
 
+/// Lay a submenu next to the row that contains this layer. The row must be `relative`.
+fn layer_beside(menu: Entity<Menu>) -> impl IntoElement {
+    div().absolute().top_0().right_0().size_0().child(
+        deferred(
+            anchored()
+                .snap_to_window_with_margin(WINDOW_MARGIN)
+                .child(div().occlude().child(menu)),
+        )
+        .priority(LAYER_PRIORITY),
+    )
+}
+
+struct Submenu {
+    /// The row that opened it.
+    index: usize,
+    menu: Entity<Menu>,
+    _dismissal: Subscription,
+}
+
 /// The open list of a menu. It takes the focus, and gives it back when it closes.
 pub struct Menu {
     label: SharedString,
     entries: Vec<MenuEntry>,
+    /// Builds the entries again after an action that keeps the menu open.
+    builder: Option<EntriesBuilder>,
     lit: Option<usize>,
+    submenu: Option<Submenu>,
+    parent: Option<WeakEntity<Self>>,
+    bounds: Bounds<Pixels>,
     focus_handle: FocusHandle,
     previous_focus: Option<FocusHandle>,
 }
@@ -194,13 +241,16 @@ impl Menu {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let label = label.into();
         let previous_focus = window.focused(cx);
         let menu = cx.new(|cx| {
             let mut menu = Self {
-                label,
+                label: label.into(),
                 entries,
+                builder: None,
                 lit: None,
+                submenu: None,
+                parent: None,
+                bounds: Bounds::default(),
                 focus_handle: cx.focus_handle(),
                 previous_focus,
             };
@@ -210,6 +260,65 @@ impl Menu {
         let handle = menu.focus_handle(cx);
         window.focus(&handle, cx);
         menu
+    }
+
+    fn open_with(
+        label: SharedString,
+        builder: &EntriesBuilder,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let entries = builder(window, cx);
+        let menu = Self::open(label, entries, window, cx);
+        menu.update(cx, |menu, _| menu.builder = Some(builder.clone()));
+        menu
+    }
+
+    fn open_submenu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .submenu
+            .as_ref()
+            .is_some_and(|open| open.index == index)
+        {
+            return;
+        }
+        let MenuEntry::Item(MenuItem {
+            label,
+            submenu: Some(builder),
+            is_disabled: false,
+            ..
+        }) = &self.entries[index]
+        else {
+            return;
+        };
+        let (label, builder) = (label.clone(), builder.clone());
+        // The submenu gives the focus back to this menu, not to a sibling that closes.
+        window.focus(&self.focus_handle, cx);
+        let menu = Self::open_with(label, &builder, window, cx);
+        let parent = cx.weak_entity();
+        menu.update(cx, |menu, _| menu.parent = Some(parent));
+        let dismissal = cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
+            if this.submenu.as_ref().is_some_and(|open| open.menu == menu) {
+                this.submenu = None;
+                cx.notify();
+            }
+        });
+        self.lit = Some(index);
+        self.submenu = Some(Submenu {
+            index,
+            menu,
+            _dismissal: dismissal,
+        });
+        cx.notify();
+    }
+
+    /// Whether a position is on this menu or on one that it opened.
+    fn covers(&self, position: Point<Pixels>, cx: &App) -> bool {
+        self.bounds.contains(&position)
+            || self
+                .submenu
+                .as_ref()
+                .is_some_and(|open| open.menu.read(cx).covers(position, cx))
     }
 
     fn is_available(&self, index: usize) -> bool {
@@ -251,12 +360,42 @@ impl Menu {
         if item.is_disabled {
             return;
         }
-        let handler = item.on_select.clone();
-        self.dismiss(window, cx);
-        if let Some(handler) = handler {
-            // The handler may open a dialog or read this menu, so it runs once this update ends.
-            window.defer(cx, move |window, cx| handler(window, cx));
+        if item.submenu.is_some() {
+            return self.open_submenu(index, window, cx);
         }
+        let handler = item.on_select.clone();
+        if item.keeps_open {
+            self.lit = Some(index);
+            let (menu, builder) = (cx.entity(), self.builder.clone());
+            window.defer(cx, move |window, cx| {
+                if let Some(handler) = handler {
+                    handler(window, cx);
+                }
+                if let Some(builder) = builder {
+                    let entries = builder(window, cx);
+                    menu.update(cx, |menu, cx| {
+                        menu.lit = menu.lit.filter(|lit| *lit < entries.len());
+                        menu.entries = entries;
+                        cx.notify();
+                    });
+                }
+            });
+            return cx.notify();
+        }
+        self.dismiss(window, cx);
+        let mut parent = self.parent.clone();
+        // The handler may open a dialog or read this menu, so it runs once this update ends.
+        window.defer(cx, move |window, cx| {
+            while let Some(menu) = parent.take().and_then(|menu| menu.upgrade()) {
+                parent = menu.update(cx, |menu, cx| {
+                    menu.dismiss(window, cx);
+                    menu.parent.clone()
+                });
+            }
+            if let Some(handler) = handler {
+                handler(window, cx);
+            }
+        });
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,6 +410,12 @@ impl Menu {
                     self.select(lit, window, cx);
                 }
             }
+            "right" => {
+                if let Some(lit) = self.lit {
+                    self.open_submenu(lit, window, cx);
+                }
+            }
+            "left" if self.parent.is_some() => self.dismiss(window, cx),
             key => {
                 let target = self
                     .step(key)
@@ -317,13 +462,28 @@ impl Render for Menu {
                     } else {
                         theme.glass.ink_mid
                     };
-                    let has_end = item.keys.is_some() || item.note.is_some() || item.is_checked;
+                    let has_submenu = item.submenu.is_some();
+                    let has_end = item.keys.is_some()
+                        || item.note.is_some()
+                        || item.is_checked
+                        || has_submenu;
+                    let submenu = self.submenu.as_ref().filter(|open| open.index == index);
                     floating_row(index, is_lit, item.is_disabled, &theme)
+                        .relative()
                         .role(Role::MenuItem)
                         .aria_label(item.label.clone())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.select(index, window, cx);
                         }))
+                        .when(has_submenu, |row| {
+                            row.aria_expanded(submenu.is_some()).on_hover(cx.listener(
+                                move |this, is_hovered: &bool, window, cx| {
+                                    if *is_hovered {
+                                        this.open_submenu(index, window, cx);
+                                    }
+                                },
+                            ))
+                        })
                         .when(has_icons, |row| {
                             row.child(match item.icon {
                                 Some(icon) => Icon::new(icon).color(icon_ink).into_any_element(),
@@ -338,20 +498,38 @@ impl Render for Menu {
                                     .children(item.keys.clone())
                                     .when(item.is_checked, |end| {
                                         end.child(Icon::new(IconName::Check))
+                                    })
+                                    .when(has_submenu, |end| {
+                                        end.child(Icon::new(IconName::CaretRight))
                                     }),
                             )
                         })
+                        .children(submenu.map(|open| layer_beside(open.menu.clone())))
                         .into_any_element()
                 }
             })
             .collect();
+        let menu = cx.entity();
         div()
             .id("menu")
             .role(Role::Menu)
             .aria_label(self.label.clone())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if !this.covers(event.position, cx) {
+                    this.dismiss(window, cx);
+                }
+            }))
+            .child(
+                canvas(
+                    move |bounds, _, cx| menu.update(cx, |menu, _| menu.bounds = bounds),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .relative()
             .flex()
             .flex_col()
             .min_w(px(200.))
@@ -365,6 +543,8 @@ impl Render for Menu {
 pub enum Trigger {
     Button(Button),
     Icon(IconButton),
+    /// Anything else, with the label that says what it opens.
+    Element(SharedString, AnyElement),
 }
 
 impl From<Button> for Trigger {
@@ -380,13 +560,33 @@ impl From<IconButton> for Trigger {
 }
 
 impl Trigger {
+    /// Open from any element, such as an avatar or a badge.
+    pub fn element(label: impl Into<SharedString>, element: impl IntoElement) -> Self {
+        Self::Element(label.into(), element.into_any_element())
+    }
+
     fn on_click(
         self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
     ) -> AnyElement {
         match self {
             Self::Button(button) => button.on_click(handler).into_any_element(),
             Self::Icon(button) => button.on_click(handler).into_any_element(),
+            Self::Element(label, element) => div()
+                .id("trigger")
+                .role(Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .rounded(radius::CONTROL)
+                .cursor_pointer()
+                .focus_ring(cx.theme(), None)
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    handler(event, window, cx);
+                })
+                .child(element)
+                .into_any_element(),
         }
     }
 }
@@ -414,7 +614,8 @@ fn hosted_trigger<T: 'static>(
     trigger: Trigger,
     host: &Entity<Host<T>>,
     open: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+    cx: &App,
+) -> Div {
     let pressed = host.clone();
     let clicked = host.clone();
     div()
@@ -423,14 +624,17 @@ fn hosted_trigger<T: 'static>(
                 host.was_dismissed_by_press = host.open.is_some();
             });
         })
-        .child(trigger.on_click(move |event, window, cx| {
-            let was_dismissed = clicked.update(cx, |host, _| {
-                std::mem::take(&mut host.was_dismissed_by_press)
-            });
-            if event.is_keyboard() || !was_dismissed {
-                open(window, cx);
-            }
-        }))
+        .child(trigger.on_click(
+            move |event, window, cx| {
+                let was_dismissed = clicked.update(cx, |host, _| {
+                    std::mem::take(&mut host.was_dismissed_by_press)
+                });
+                if event.is_keyboard() || !was_dismissed {
+                    open(window, cx);
+                }
+            },
+            cx,
+        ))
 }
 
 /// The actions of an object, opened by a button.
@@ -457,6 +661,10 @@ impl DropdownMenu {
             entries: Rc::new(entries),
         }
     }
+
+    pub(super) fn trigger_mut(&mut self) -> &mut Trigger {
+        &mut self.trigger
+    }
 }
 
 fn show_menu(host: &Entity<Host<Entity<Menu>>>, menu: Entity<Menu>, cx: &mut App) {
@@ -480,11 +688,15 @@ impl RenderOnce for DropdownMenu {
             .id(self.id)
             .relative()
             .flex_none()
-            .child(hosted_trigger(self.trigger, &host, move |window, cx| {
-                let entries = entries(window, cx);
-                let menu = Menu::open(label.clone(), entries, window, cx);
-                show_menu(&opened, menu, cx);
-            }))
+            .child(hosted_trigger(
+                self.trigger,
+                &host,
+                move |window, cx| {
+                    let menu = Menu::open_with(label.clone(), &entries, window, cx);
+                    show_menu(&opened, menu, cx);
+                },
+                cx,
+            ))
             .children(menu.map(layer_below))
     }
 }
@@ -526,8 +738,7 @@ impl RenderOnce for ContextMenu {
         let open: ValueHandler<Point<Pixels>> = {
             let (label, entries) = (self.label, self.entries);
             Rc::new(move |at, window, cx| {
-                let entries = entries(window, cx);
-                let menu = Menu::open(label.clone(), entries, window, cx);
+                let menu = Menu::open_with(label.clone(), &entries, window, cx);
                 position.update(cx, |position, _| *position = at);
                 show_menu(&host, menu, cx);
             })
@@ -571,6 +782,7 @@ pub struct Popover {
     id: ElementId,
     title: SharedString,
     trigger: Trigger,
+    width: Pixels,
     content: ContentBuilder,
 }
 
@@ -586,8 +798,15 @@ impl Popover {
             id: id.into(),
             title: title.into(),
             trigger: trigger.into(),
+            width: px(260.),
             content: Rc::new(move |window, cx| content(window, cx).into_any_element()),
         }
+    }
+
+    #[must_use]
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
+        self
     }
 }
 
@@ -635,7 +854,7 @@ impl RenderOnce for Popover {
             .flex()
             .flex_col()
             .gap(space::S3)
-            .w(px(260.))
+            .w(self.width)
             .pt(space::S3)
             .px(space::S4)
             .pb(space::S4)
@@ -648,18 +867,23 @@ impl RenderOnce for Popover {
             .id(self.id)
             .relative()
             .flex_none()
-            .child(hosted_trigger(self.trigger, &host, move |window, cx| {
-                let previous_focus = window.focused(cx);
-                let focus_handle = cx.focus_handle();
-                window.focus(&focus_handle, cx);
-                opened.update(cx, |host, cx| {
-                    host.open = Some(PopoverState {
-                        focus_handle,
-                        previous_focus,
+            .child(hosted_trigger(
+                self.trigger,
+                &host,
+                move |window, cx| {
+                    let previous_focus = window.focused(cx);
+                    let focus_handle = cx.focus_handle();
+                    window.focus(&focus_handle, cx);
+                    opened.update(cx, |host, cx| {
+                        host.open = Some(PopoverState {
+                            focus_handle,
+                            previous_focus,
+                        });
+                        cx.notify();
                     });
-                    cx.notify();
-                });
-            }))
+                },
+                cx,
+            ))
             .children(surface.map(layer_below))
     }
 }

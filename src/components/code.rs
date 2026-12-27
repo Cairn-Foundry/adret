@@ -91,7 +91,7 @@ impl CodeLine {
         self
     }
 
-    fn render(self, theme: &Theme) -> Div {
+    fn render(self, has_gutter: bool, theme: &Theme) -> Div {
         let (background, sign, sign_ink) = match self.change {
             LineChange::Unchanged => (None, "", theme.ink.low),
             LineChange::Added => (Some(theme.diff.added), "+", theme.state.success.ink),
@@ -109,25 +109,30 @@ impl CodeLine {
             .min_h(TypeStyle::CODE.line)
             .whitespace_nowrap()
             .when_some(background, |line, color| line.bg(color))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_end()
-                    .w(px(52.))
-                    .pr(space::S2)
-                    .text_color(theme.ink.low)
-                    .children(self.number.map(|number| number.to_string())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_center()
-                    .w(px(20.))
-                    .text_color(sign_ink)
-                    .child(sign),
-            )
+            .map(|line| {
+                if !has_gutter {
+                    return line.pl(space::S3);
+                }
+                line.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .w(px(52.))
+                        .pr(space::S2)
+                        .text_color(theme.ink.low)
+                        .children(self.number.map(|number| number.to_string())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .w(px(20.))
+                        .text_color(sign_ink)
+                        .child(sign),
+                )
+            })
             .child(
                 div().pr(space::S4).child(
                     StyledText::new(SharedString::from(self.text)).with_highlights(highlights),
@@ -140,19 +145,29 @@ impl CodeLine {
 #[derive(IntoElement)]
 pub struct CodeBlock {
     lines: Vec<CodeLine>,
+    has_gutter: bool,
 }
 
 impl CodeBlock {
     pub fn new(lines: impl IntoIterator<Item = CodeLine>) -> Self {
         Self {
             lines: lines.into_iter().collect(),
+            has_gutter: true,
         }
+    }
+
+    /// Leave out the line numbers and the signs of a diff, for an extract in a text.
+    #[must_use]
+    pub fn without_gutter(mut self) -> Self {
+        self.has_gutter = false;
+        self
     }
 }
 
 impl RenderOnce for CodeBlock {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
+        let has_gutter = self.has_gutter;
         div()
             .id("code")
             .flex()
@@ -164,6 +179,10 @@ impl RenderOnce for CodeBlock {
             .bg(theme.surface.sheet)
             .text_code()
             .text_color(theme.ink.high)
-            .children(self.lines.into_iter().map(|line| line.render(theme)))
+            .children(
+                self.lines
+                    .into_iter()
+                    .map(|line| line.render(has_gutter, theme)),
+            )
     }
 }

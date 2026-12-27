@@ -6,7 +6,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::Gallery;
+use crate::{Gallery, samples::Samples};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -16,19 +16,29 @@ pub enum Page {
     Status,
     Floating,
     Data,
+    Fields,
+    Layout,
+    Collections,
+    Conversation,
+    Figures,
     Agents,
     Editor,
     Icons,
 }
 
 impl Page {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 14] = [
         Self::Board,
         Self::Actions,
         Self::Inputs,
         Self::Status,
         Self::Floating,
         Self::Data,
+        Self::Fields,
+        Self::Layout,
+        Self::Collections,
+        Self::Conversation,
+        Self::Figures,
         Self::Agents,
         Self::Editor,
         Self::Icons,
@@ -42,6 +52,11 @@ impl Page {
             Self::Status => "Status",
             Self::Floating => "Floating",
             Self::Data => "Data",
+            Self::Fields => "Fields",
+            Self::Layout => "Layout",
+            Self::Collections => "Collections",
+            Self::Conversation => "Conversation",
+            Self::Figures => "Figures",
             Self::Agents => "Agents",
             Self::Editor => "Editor",
             Self::Icons => "Icons",
@@ -56,6 +71,11 @@ impl Page {
             Self::Status => IconName::Clock,
             Self::Floating => IconName::Chat,
             Self::Data => IconName::Columns,
+            Self::Fields => IconName::Calendar,
+            Self::Layout => IconName::Sidebar,
+            Self::Collections => IconName::Folder,
+            Self::Conversation => IconName::Chat,
+            Self::Figures => IconName::Ruler,
             Self::Agents => IconName::Agent,
             Self::Editor => IconName::File,
             Self::Icons => IconName::Components,
@@ -70,6 +90,11 @@ impl Page {
             Self::Status => "Read the shape first, the word next, the colour last.",
             Self::Floating => "What goes above the sheet.",
             Self::Data => "Opaque and quiet surfaces.",
+            Self::Fields => "Dates, colours, numbers, secrets and shortcuts.",
+            Self::Layout => "What holds the rest: settings, sections and panels.",
+            Self::Collections => "Open, close, fold and put in order.",
+            Self::Conversation => "Messages, comments and formatted text.",
+            Self::Figures => "Read at a glance, then act.",
             Self::Agents => "The work of an agent, without drowning the reader.",
             Self::Editor => "",
             Self::Icons => "At rest, then active.",
@@ -179,19 +204,20 @@ pub struct State {
     milestone: Entity<Select>,
     empty_milestone: Entity<Select>,
     labels: Entity<Combobox>,
+    samples: Samples,
 }
 
-type Cx<'a> = Context<'a, Gallery>;
+pub type Cx<'a> = Context<'a, Gallery>;
 
-fn column() -> Div {
+pub fn column() -> Div {
     div().flex().flex_col().gap(space::S3)
 }
 
-fn row() -> Div {
+pub fn row() -> Div {
     div().flex().flex_wrap().items_center().gap(space::S3)
 }
 
-fn section(title: &'static str, content: impl IntoElement, cx: &App) -> Div {
+pub fn section(title: &'static str, content: impl IntoElement, cx: &App) -> Div {
     column()
         .child(
             div()
@@ -203,7 +229,7 @@ fn section(title: &'static str, content: impl IntoElement, cx: &App) -> Div {
 }
 
 /// Two columns of sections.
-fn sheet(left: Vec<Div>, right: Vec<Div>) -> AnyElement {
+pub fn sheet(left: Vec<Div>, right: Vec<Div>) -> AnyElement {
     let side = |sections: Vec<Div>| {
         div()
             .flex()
@@ -281,7 +307,12 @@ impl State {
                     .icon(IconName::Tag)
                     .creatable()
             }),
+            samples: Samples::new(cx),
         }
+    }
+
+    pub fn samples_mut(&mut self) -> &mut Samples {
+        &mut self.samples
     }
 
     pub fn header(&self, page: Page, cx: &mut Cx) -> ViewHeader {
@@ -314,6 +345,11 @@ impl State {
             Page::Status => self.status(cx),
             Page::Floating => self.floating(cx),
             Page::Data => self.data(cx),
+            Page::Fields => self.samples.fields(cx),
+            Page::Layout => self.samples.layout(cx),
+            Page::Collections => self.samples.collections(cx),
+            Page::Conversation => self.samples.conversation(cx),
+            Page::Figures => self.samples.figures(cx),
             Page::Agents => agents(cx),
             Page::Editor => editor(cx),
             Page::Icons => icons(cx),

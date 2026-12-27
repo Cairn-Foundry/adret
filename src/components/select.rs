@@ -8,10 +8,11 @@ use gpui::{
 
 use crate::{
     components::{
+        label::Tag,
         menu::{floating_row, layer_below, row_end},
         roving::step,
         status::Loader,
-        text_input::{InputEvent, TextInput},
+        text_input::{Backspace, InputEvent, TextInput},
     },
     icon::{Icon, IconName},
     labels::{Labels, fill_in},
@@ -357,6 +358,8 @@ pub enum ComboboxEvent {
     Chosen(SharedString),
     /// The typed text matches no option, and the user asked to create it.
     Created(SharedString),
+    /// Taken out of a selection of several options.
+    Removed(SharedString),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,10 +368,12 @@ enum Suggestion {
     Create(SharedString),
 }
 
-/// One choice in a long list, with a filter and creation on the fly.
+/// One choice or several in a long list, with a filter and creation on the fly.
 pub struct Combobox {
     input: Entity<TextInput>,
     options: Vec<SharedString>,
+    /// The chosen options, when there can be several.
+    selection: Option<Vec<SharedString>>,
     icon: Option<IconName>,
     can_create: bool,
     lit: usize,
@@ -403,6 +408,7 @@ impl Combobox {
         Self {
             input,
             options: options.into_iter().map(Into::into).collect(),
+            selection: None,
             icon: None,
             can_create: false,
             lit: 0,
@@ -424,6 +430,32 @@ impl Combobox {
     pub fn creatable(mut self) -> Self {
         self.can_create = true;
         self
+    }
+
+    /// Choose several options, shown as tags. These ones are already chosen.
+    ///
+    /// The list stays open after a choice, and Backspace in an empty field removes the last tag.
+    #[must_use]
+    pub fn multiple(
+        mut self,
+        selection: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.selection = Some(selection.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// The chosen options, when there can be several.
+    #[must_use]
+    pub fn selection(&self) -> &[SharedString] {
+        self.selection.as_deref().unwrap_or_default()
+    }
+
+    fn remove(&mut self, text: &SharedString, cx: &mut Context<Self>) {
+        if let Some(selection) = &mut self.selection {
+            selection.retain(|chosen| chosen != text);
+            cx.emit(ComboboxEvent::Removed(text.clone()));
+            cx.notify();
+        }
     }
 
     /// The text field, to change its placeholder or its state.
@@ -464,6 +496,23 @@ impl Combobox {
             Suggestion::Existing(text) => (text.clone(), ComboboxEvent::Chosen(text)),
             Suggestion::Create(text) => (text.clone(), ComboboxEvent::Created(text)),
         };
+        if self.selection().contains(&text) {
+            return self.remove(&text, cx);
+        }
+        if let Some(selection) = &mut self.selection {
+            selection.push(text.clone());
+            if matches!(event, ComboboxEvent::Created(_)) {
+                self.options.push(text);
+            }
+            let has_query = !self.input.read(cx).text().is_empty();
+            self.input.update(cx, |input, cx| input.set_text("", cx));
+            // The whole list is back, so the row that was lit is another option.
+            if has_query {
+                self.lit = 0;
+            }
+            cx.emit(event);
+            return cx.notify();
+        }
         self.input.update(cx, |input, cx| input.set_text(text, cx));
         self.is_open = false;
         cx.emit(event);
@@ -513,6 +562,11 @@ impl Render for Combobox {
                 .into_iter()
                 .enumerate()
                 .map(|(index, suggestion)| {
+                    let is_lit = index == self.lit;
+                    let is_chosen = matches!(
+                        &suggestion,
+                        Suggestion::Existing(name) if self.selection().contains(name)
+                    );
                     let (icon, label) = match &suggestion {
                         Suggestion::Existing(name) => (self.icon, name.clone()),
                         Suggestion::Create(name) => (
@@ -520,14 +574,18 @@ impl Render for Combobox {
                             fill_in(&Labels::get(cx).create, &[("name", name)]),
                         ),
                     };
-                    floating_row(index, index == self.lit, false, &theme)
+                    floating_row(index, is_lit, false, &theme)
                         .role(Role::ListBoxOption)
                         .aria_label(label.clone())
+                        .aria_selected(is_chosen)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.choose(suggestion.clone(), cx);
                         }))
                         .children(icon.map(Icon::new))
                         .child(label)
+                        .when(is_chosen, |row| {
+                            row.child(row_end(is_lit, &theme).child(Icon::new(IconName::Check)))
+                        })
                         .into_any_element()
                 })
                 .collect();
@@ -540,13 +598,41 @@ impl Render for Combobox {
                 )),
             )
         });
+        let tags: Vec<Tag> = self
+            .selection()
+            .iter()
+            .map(|chosen| {
+                let (picker, name) = (cx.entity(), chosen.clone());
+                Tag::new(chosen.clone(), chosen.clone()).on_remove(move |_, cx| {
+                    picker.update(cx, |this, cx| this.remove(&name, cx));
+                })
+            })
+            .collect();
         div()
             .relative()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .w_full()
             .on_key_down(cx.listener(Self::on_key_down))
+            // The field handles Backspace as an action, before the key reaches this element.
+            .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
+                let input = this.input.read(cx);
+                let is_typing = input.focus_handle(cx).is_focused(window);
+                if is_typing
+                    && input.text().is_empty()
+                    && let Some(last) = this.selection().last().cloned()
+                {
+                    cx.stop_propagation();
+                    this.remove(&last, cx);
+                }
+            }))
             .child(measure_width(self.width, cx, |this, width| {
                 this.width = width;
             }))
+            .when(!tags.is_empty(), |this| {
+                this.child(div().flex().flex_wrap().gap(space::S1).children(tags))
+            })
             .child(self.input.clone())
             .children(list)
     }

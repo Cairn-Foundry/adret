@@ -3,13 +3,15 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Axis, ClickEvent, CursorStyle, Div, ElementId, FontWeight, IntoElement,
-    Pixels, RenderOnce, Role, SharedString, Stateful, Window, div, prelude::*, px,
+    AnyElement, App, Axis, ClickEvent, CursorStyle, Div, ElementId, Entity, FontWeight,
+    IntoElement, Pixels, RenderOnce, Role, ScrollStrategy, SharedString, Stateful,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
 use crate::{
     components::{
         ClickHandler, ValueHandler,
+        button::{ButtonSize, ButtonVariant, IconButton},
         roving::{group_focus, step},
         status::{Loader, StageMark},
     },
@@ -34,8 +36,11 @@ pub struct ListRow {
     is_disabled: bool,
     is_loading: bool,
     has_ring: bool,
+    actions: Vec<IconButton>,
     on_click: Option<ClickHandler>,
 }
+
+const HOVER_GROUP: &str = "row";
 
 impl ListRow {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {
@@ -51,8 +56,18 @@ impl ListRow {
             is_disabled: false,
             is_loading: false,
             has_ring: false,
+            actions: Vec::new(),
             on_click: None,
         }
+    }
+
+    /// A quick action at the end of the row, shown when the row is hovered or selected.
+    ///
+    /// Every action must also exist somewhere else, such as a menu.
+    #[must_use]
+    pub fn action(mut self, action: IconButton) -> Self {
+        self.actions.push(action);
+        self
     }
 
     #[must_use]
@@ -141,6 +156,7 @@ impl RenderOnce for ListRow {
         };
         div()
             .id(self.id)
+            .group(HOVER_GROUP)
             .role(Role::ListBoxOption)
             .aria_label(self.title.clone())
             .aria_selected(self.is_selected)
@@ -189,6 +205,22 @@ impl RenderOnce for ListRow {
                     .text_color(if has_error { danger } else { mid })
                     .child(note)
             }))
+            .when(!self.actions.is_empty() && !self.is_disabled, |row| {
+                let actions = self
+                    .actions
+                    .into_iter()
+                    .map(|action| action.variant(ButtonVariant::Ghost).size(ButtonSize::Small));
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .when(!self.is_selected, |end| {
+                            end.invisible()
+                                .group_hover(HOVER_GROUP, |style| style.visible())
+                        })
+                        .children(actions),
+                )
+            })
     }
 }
 
@@ -222,15 +254,89 @@ impl RowSelection {
     }
 }
 
+/// What a [`List`] and a [`VirtualList`] share: a selection, and what to do with it.
+#[derive(Clone, Default)]
+struct Selecting {
+    selection: Option<RowSelection>,
+    on_select: Option<ValueHandler<RowSelection>>,
+    on_open: Option<ValueHandler<usize>>,
+}
+
+impl Selecting {
+    /// The container of the rows. `on_reach` is called with the row that the keyboard reaches.
+    fn container(
+        &self,
+        id: ElementId,
+        label: SharedString,
+        count: usize,
+        is_available: impl Fn(usize, &mut Window, &mut App) -> bool + 'static,
+        on_reach: impl Fn(usize) + 'static,
+    ) -> Stateful<Div> {
+        let this = self.clone();
+        div()
+            .id(id)
+            .role(Role::ListBox)
+            .aria_label(label)
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let current = this.selection.map(|selection| selection.head);
+                if key == "enter" {
+                    if let (Some(on_open), Some(current)) = (&this.on_open, current) {
+                        cx.stop_propagation();
+                        on_open(current, window, cx);
+                    }
+                    return;
+                }
+                let next = step(key, Axis::Vertical, current, count, |index| {
+                    is_available(index, window, cx)
+                });
+                if let (Some(on_select), Some(next)) = (&this.on_select, next) {
+                    cx.stop_propagation();
+                    on_reach(next);
+                    let extend = event.keystroke.modifiers.shift;
+                    let selection = this
+                        .selection
+                        .unwrap_or(RowSelection::single(next))
+                        .moved(next, extend);
+                    on_select(selection, window, cx);
+                }
+            })
+            .flex()
+            .flex_col()
+            .w_full()
+    }
+
+    fn row(&self, mut row: ListRow, index: usize, has_ring: bool) -> ListRow {
+        let this = self.clone();
+        let selection = self.selection;
+        row.is_selected = selection.is_some_and(|selection| selection.contains(index));
+        row.has_ring = has_ring && index == selection.map_or(0, |selection| selection.head);
+        row.on_click(move |event, window, cx| {
+            if let Some(on_open) = &this.on_open
+                && event.click_count() == 2
+            {
+                return on_open(index, window, cx);
+            }
+            if let Some(on_select) = &this.on_select {
+                let selection = selection
+                    .unwrap_or(RowSelection::single(index))
+                    .moved(index, event.modifiers().shift);
+                on_select(selection, window, cx);
+            }
+        })
+    }
+}
+
 /// Rows with a keyboard: arrows to move, Shift to extend the selection, Enter to open.
+///
+/// Above a few hundred rows, use a [`VirtualList`].
 #[derive(IntoElement)]
 pub struct List {
     id: ElementId,
     label: SharedString,
     rows: Vec<ListRow>,
-    selection: Option<RowSelection>,
-    on_select: Option<ValueHandler<RowSelection>>,
-    on_open: Option<ValueHandler<usize>>,
+    headings: Vec<(usize, SharedString)>,
+    selecting: Selecting,
 }
 
 impl List {
@@ -244,9 +350,107 @@ impl List {
             id: id.into(),
             label: label.into(),
             rows: rows.into_iter().collect(),
-            selection,
-            on_select: None,
-            on_open: None,
+            headings: Vec::new(),
+            selecting: Selecting {
+                selection,
+                ..Selecting::default()
+            },
+        }
+    }
+
+    /// Start a titled group at this row. Call it in the order of the rows.
+    #[must_use]
+    pub fn heading(mut self, first_row: usize, title: impl Into<SharedString>) -> Self {
+        self.headings.push((first_row, title.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn on_select(
+        mut self,
+        handler: impl Fn(RowSelection, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.selecting.on_select = Some(Rc::new(handler));
+        self
+    }
+
+    /// Called on Enter and on a double click.
+    #[must_use]
+    pub fn on_open(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.selecting.on_open = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for List {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (handle, has_ring) = group_focus(&self.id, window, cx);
+        let selecting = self.selecting;
+        let available: Vec<bool> = self.rows.iter().map(|row| !row.is_disabled).collect();
+        let mut headings = self.headings.into_iter().peekable();
+        let ink = cx.theme().ink.mid;
+        let mut elements: Vec<AnyElement> = Vec::new();
+        for (index, row) in self.rows.into_iter().enumerate() {
+            while let Some((_, title)) = headings.next_if(|(first, _)| *first <= index) {
+                elements.push(
+                    div()
+                        .flex_none()
+                        .px(space::S3)
+                        .pt(space::S4)
+                        .pb(space::S1)
+                        .text_note()
+                        .text_color(ink)
+                        .child(title)
+                        .into_any_element(),
+                );
+            }
+            elements.push(selecting.row(row, index, has_ring).into_any_element());
+        }
+        selecting
+            .container(
+                self.id,
+                self.label,
+                available.len(),
+                move |index, _, _| available[index],
+                |_| {},
+            )
+            .track_focus(&handle)
+            .children(elements)
+    }
+}
+
+type RowBuilder = Rc<dyn Fn(usize, &mut Window, &mut App) -> ListRow>;
+
+/// A [`List`] that only builds the rows on screen, for thousands of them.
+///
+/// It scrolls by itself and fills its parent, which must have a height.
+#[derive(IntoElement)]
+pub struct VirtualList {
+    id: ElementId,
+    label: SharedString,
+    count: usize,
+    row: RowBuilder,
+    selecting: Selecting,
+}
+
+impl VirtualList {
+    /// `row` builds the row at an index, each time it is on screen.
+    pub fn new(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        count: usize,
+        selection: Option<RowSelection>,
+        row: impl Fn(usize, &mut Window, &mut App) -> ListRow + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            count,
+            row: Rc::new(row),
+            selecting: Selecting {
+                selection,
+                ..Selecting::default()
+            },
         }
     }
 
@@ -255,73 +459,53 @@ impl List {
         mut self,
         handler: impl Fn(RowSelection, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_select = Some(Rc::new(handler));
+        self.selecting.on_select = Some(Rc::new(handler));
         self
     }
 
     /// Called on Enter and on a double click.
     #[must_use]
     pub fn on_open(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
-        self.on_open = Some(Rc::new(handler));
+        self.selecting.on_open = Some(Rc::new(handler));
         self
     }
 }
 
-impl RenderOnce for List {
+/// Where a list of lazy rows is scrolled, kept between frames.
+fn lazy_scroll(id: &ElementId, window: &mut Window, cx: &mut App) -> UniformListScrollHandle {
+    window
+        .use_keyed_state((id.clone(), "scroll"), cx, |_, _| {
+            UniformListScrollHandle::new()
+        })
+        .read(cx)
+        .clone()
+}
+
+impl RenderOnce for VirtualList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (handle, has_ring) = group_focus(&self.id, window, cx);
-        let selection = self.selection;
-        let available: Vec<bool> = self.rows.iter().map(|row| !row.is_disabled).collect();
-        let (on_select, on_open) = (self.on_select, self.on_open);
-        let (selected_by_key, opened_by_key) = (on_select.clone(), on_open.clone());
-        div()
-            .id(self.id)
-            .role(Role::ListBox)
-            .aria_label(self.label)
+        let scroll = lazy_scroll(&self.id, window, cx);
+        let (reached, probe, row) = (scroll.clone(), self.row.clone(), self.row);
+        let selecting = self.selecting;
+        selecting
+            .container(
+                self.id,
+                self.label,
+                self.count,
+                move |index, window, cx| !probe(index, window, cx).is_disabled,
+                move |index| reached.scroll_to_item(index, ScrollStrategy::Nearest),
+            )
             .track_focus(&handle)
-            .on_key_down(move |event, window, cx| {
-                let key = event.keystroke.key.as_str();
-                let current = selection.map(|selection| selection.head);
-                if key == "enter" {
-                    if let (Some(on_open), Some(current)) = (&opened_by_key, current) {
-                        cx.stop_propagation();
-                        on_open(current, window, cx);
-                    }
-                    return;
-                }
-                let next = step(key, Axis::Vertical, current, available.len(), |index| {
-                    available[index]
-                });
-                if let (Some(on_select), Some(next)) = (&selected_by_key, next) {
-                    cx.stop_propagation();
-                    let extend = event.keystroke.modifiers.shift;
-                    let selection = selection
-                        .unwrap_or(RowSelection::single(next))
-                        .moved(next, extend);
-                    on_select(selection, window, cx);
-                }
-            })
-            .flex()
-            .flex_col()
-            .w_full()
-            .children(self.rows.into_iter().enumerate().map(|(index, mut row)| {
-                row.is_selected = selection.is_some_and(|selection| selection.contains(index));
-                row.has_ring = has_ring && index == selection.map_or(0, |selection| selection.head);
-                let (on_select, on_open) = (on_select.clone(), on_open.clone());
-                row.on_click(move |event, window, cx| {
-                    if let Some(on_open) = &on_open
-                        && event.click_count() == 2
-                    {
-                        return on_open(index, window, cx);
-                    }
-                    if let Some(on_select) = &on_select {
-                        let selection = selection
-                            .unwrap_or(RowSelection::single(index))
-                            .moved(index, event.modifiers().shift);
-                        on_select(selection, window, cx);
-                    }
+            .size_full()
+            .child(
+                uniform_list("rows", self.count, move |range, window, cx| {
+                    range
+                        .map(|index| selecting.row(row(index, window, cx), index, has_ring))
+                        .collect()
                 })
-            }))
+                .track_scroll(&scroll)
+                .size_full(),
+            )
     }
 }
 
@@ -400,6 +584,67 @@ impl Column {
 }
 
 type SortHandler = Rc<dyn Fn(usize, SortDirection, &mut Window, &mut App)>;
+type CellsBuilder = Rc<dyn Fn(usize, &mut Window, &mut App) -> Vec<AnyElement>>;
+
+/// What the rows of a [`DataTable`] need to draw themselves.
+#[derive(Clone)]
+struct TableRows {
+    columns: Rc<Vec<Column>>,
+    /// The cell under the keyboard.
+    cursor: Entity<(usize, usize)>,
+    current: (usize, usize),
+    has_ring: bool,
+    selected: Option<usize>,
+    on_select: Option<ValueHandler<usize>>,
+    on_open: Option<ValueHandler<usize>>,
+}
+
+impl TableRows {
+    fn row(&self, row: usize, cells: Vec<AnyElement>, cx: &App) -> Stateful<Div> {
+        let theme = cx.theme();
+        let surface = theme.surface;
+        let is_selected = self.selected == Some(row);
+        let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
+        let cells = self.columns.iter().zip(cells).enumerate();
+        div()
+            .id(row)
+            .role(Role::Row)
+            .aria_selected(is_selected)
+            .flex()
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(theme.line.hair)
+            .when(is_selected, |element| element.bg(surface.raised_pressed))
+            .when(!is_selected, |element| {
+                element.hover(|style| style.bg(surface.raised))
+            })
+            .on_click(move |event, window, cx| {
+                let handler = if event.click_count() == 2 {
+                    &on_open
+                } else {
+                    &on_select
+                };
+                if let Some(handler) = handler {
+                    handler(row, window, cx);
+                }
+            })
+            .children(cells.map(|(index, (column, cell))| {
+                let cursor = self.cursor.clone();
+                column
+                    .cell(div().id(index))
+                    .role(Role::GridCell)
+                    .when(column.is_data, TextStyles::text_data)
+                    .when(self.has_ring && self.current == (row, index), |element| {
+                        element.shadow(vec![inner_line(theme.focus.ring, px(2.))])
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        cursor.update(cx, |cursor, _| *cursor = (row, index));
+                    })
+                    .child(cell)
+            }))
+    }
+}
 
 /// Compares objects. The arrows move between cells, Enter opens the row.
 #[derive(IntoElement)]
@@ -408,6 +653,7 @@ pub struct DataTable {
     label: SharedString,
     columns: Vec<Column>,
     rows: Vec<Vec<AnyElement>>,
+    lazy_rows: Option<(usize, CellsBuilder)>,
     sort: Option<(usize, SortDirection)>,
     selected: Option<usize>,
     on_sort: Option<SortHandler>,
@@ -426,6 +672,7 @@ impl DataTable {
             label: label.into(),
             columns: columns.into_iter().collect(),
             rows: Vec::new(),
+            lazy_rows: None,
             sort: None,
             selected: None,
             on_sort: None,
@@ -438,6 +685,20 @@ impl DataTable {
     #[must_use]
     pub fn row(mut self, cells: impl IntoIterator<Item = AnyElement>) -> Self {
         self.rows.push(cells.into_iter().collect());
+        self
+    }
+
+    /// Only build the rows on screen, for thousands of them. Replaces [`DataTable::row`].
+    ///
+    /// The rows then scroll under the header, and the table fills its parent, which must have a
+    /// height.
+    #[must_use]
+    pub fn lazy_rows(
+        mut self,
+        count: usize,
+        cells: impl Fn(usize, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+    ) -> Self {
+        self.lazy_rows = Some((count, Rc::new(cells)));
         self
     }
 
@@ -528,18 +789,29 @@ impl RenderOnce for DataTable {
         let (handle, has_ring) = group_focus(&self.id, window, cx);
         let cursor =
             window.use_keyed_state((self.id.clone(), "cell"), cx, |_, _| (0_usize, 0_usize));
+        let scroll = lazy_scroll(&self.id, window, cx);
         let header = self.header(cx);
-        let theme = cx.theme();
-        let surface = theme.surface;
-        let (row_count, column_count) = (self.rows.len(), self.columns.len());
+        let row_count = match &self.lazy_rows {
+            Some((count, _)) => *count,
+            None => self.rows.len(),
+        };
+        let column_count = self.columns.len();
         // Rows may have been removed since the last frame.
         let current = {
             let (row, column) = *cursor.read(cx);
             (row.min(row_count.saturating_sub(1)), column)
         };
         let (selected_by_key, opened_by_key) = (self.on_select.clone(), self.on_open.clone());
-        let moved = cursor.clone();
-        let columns = Rc::new(self.columns);
+        let (moved, reached) = (cursor.clone(), scroll.clone());
+        let rows = TableRows {
+            columns: Rc::new(self.columns),
+            cursor,
+            current,
+            has_ring,
+            selected: self.selected,
+            on_select: self.on_select,
+            on_open: self.on_open,
+        };
         div()
             .id(self.id)
             .role(Role::Grid)
@@ -568,6 +840,7 @@ impl RenderOnce for DataTable {
                     _ => return,
                 };
                 cx.stop_propagation();
+                reached.scroll_to_item(next.0, ScrollStrategy::Nearest);
                 moved.update(cx, |cursor, cx| {
                     *cursor = next;
                     cx.notify();
@@ -583,49 +856,25 @@ impl RenderOnce for DataTable {
             .w_full()
             .text_body()
             .child(header)
-            .children(self.rows.into_iter().enumerate().map(|(row, cells)| {
-                let is_selected = self.selected == Some(row);
-                let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
-                let (columns, cursor) = (columns.clone(), cursor.clone());
-                div()
-                    .id(row)
-                    .role(Role::Row)
-                    .aria_selected(is_selected)
-                    .flex()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(theme.line.hair)
-                    .when(is_selected, |element| element.bg(surface.raised_pressed))
-                    .when(!is_selected, |element| {
-                        element.hover(|style| style.bg(surface.raised))
+            .map(|table| match self.lazy_rows {
+                Some((count, cells)) => table.size_full().child(
+                    uniform_list("rows", count, move |range, window, cx| {
+                        range
+                            .map(|index| {
+                                let cells = cells(index, window, cx);
+                                rows.row(index, cells, cx)
+                            })
+                            .collect()
                     })
-                    .on_click(move |event, window, cx| {
-                        let handler = if event.click_count() == 2 {
-                            &on_open
-                        } else {
-                            &on_select
-                        };
-                        if let Some(handler) = handler {
-                            handler(row, window, cx);
-                        }
-                    })
-                    .children(cells.into_iter().take(column_count).enumerate().map(
-                        move |(index, cell)| {
-                            let cursor = cursor.clone();
-                            columns[index]
-                                .cell(div().id(index))
-                                .role(Role::GridCell)
-                                .when(columns[index].is_data, TextStyles::text_data)
-                                .when(has_ring && current == (row, index), |element| {
-                                    element.shadow(vec![inner_line(theme.focus.ring, px(2.))])
-                                })
-                                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                                    cursor.update(cx, |cursor, _| *cursor = (row, index));
-                                })
-                                .child(cell)
-                        },
-                    ))
-            }))
+                    .track_scroll(&scroll)
+                    .flex_1()
+                    .min_h_0(),
+                ),
+                None => {
+                    let built = self.rows.into_iter().enumerate();
+                    table.children(built.map(|(index, cells)| rows.row(index, cells, cx)))
+                }
+            })
     }
 }
 

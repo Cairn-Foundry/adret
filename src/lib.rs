@@ -58,6 +58,7 @@ pub fn init(cx: &mut App, config: Config) -> Result<()> {
     config.fonts.load(cx)?;
     cx.set_global(config.labels);
     cx.set_global(config.colors);
+    cx.set_global(config.week_start);
     Theme::new(config.mode, config.light, config.glass).activate(cx);
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, Some(FOCUS_CONTEXT)),

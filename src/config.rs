@@ -5,6 +5,7 @@ use std::rc::Rc;
 use gpui::{App, Global};
 
 use crate::{
+    components::date_picker::Weekday,
     labels::Labels,
     light::Light,
     theme::{Glass, Mode, Theme},
@@ -38,6 +39,7 @@ pub struct Config {
     pub(crate) labels: Labels,
     pub(crate) fonts: Fonts,
     pub(crate) colors: ColorOverrides,
+    pub(crate) week_start: WeekStart,
 }
 
 impl Config {
@@ -85,7 +87,20 @@ impl Config {
         self.colors = ColorOverrides(Some(Rc::new(change)));
         self
     }
+
+    /// The first column of the calendars. Monday by default.
+    #[must_use]
+    pub fn week_start(mut self, day: Weekday) -> Self {
+        self.week_start = WeekStart(day);
+        self
+    }
 }
+
+/// The first column of the calendars.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WeekStart(pub Weekday);
+
+impl Global for WeekStart {}
 
 type ThemeChange = Rc<dyn Fn(&mut Theme)>;
 

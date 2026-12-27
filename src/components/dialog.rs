@@ -85,6 +85,7 @@ pub struct Dialog {
     content: Vec<AnyElement>,
     actions: Vec<Button>,
     initial_focus: Option<FocusHandle>,
+    width: Pixels,
     has_close_button: bool,
     on_cancel: CloseHandler,
 }
@@ -102,6 +103,7 @@ impl Dialog {
             content: Vec::new(),
             actions: Vec::new(),
             initial_focus: None,
+            width: px(440.),
             has_close_button: true,
             on_cancel: Rc::new(on_cancel),
         }
@@ -118,6 +120,13 @@ impl Dialog {
     #[must_use]
     pub fn initial_focus(mut self, handle: FocusHandle) -> Self {
         self.initial_focus = Some(handle);
+        self
+    }
+
+    /// For a content that needs more room than a question. It never exceeds the window.
+    #[must_use]
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
         self
     }
 
@@ -156,7 +165,7 @@ impl RenderOnce for Dialog {
         })
         .flex()
         .flex_col()
-        .w(px(440.))
+        .w(self.width)
         .max_w(viewport.width - space::S8)
         .max_h(viewport.height - space::S8)
         .bg(theme.surface.sheet)

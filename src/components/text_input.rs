@@ -6,10 +6,11 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Role, SharedString,
-    Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Role, ScrollEvent,
+    SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     components::{
@@ -28,6 +29,10 @@ use crate::{
 
 const CONTEXT: &str = "AdretInput";
 const MULTILINE_CONTEXT: &str = "AdretInput multiline";
+/// A text area where Enter sends, and Shift with Enter starts a line.
+const SENDING_CONTEXT: &str = "AdretInput multiline sending";
+/// Takes the place of each character of a hidden password.
+const BULLET: &str = "\u{2022}";
 const CARET_WIDTH: Pixels = px(1.5);
 const SELECTION_ALPHA: f32 = 0.24;
 
@@ -68,6 +73,7 @@ actions!(
 pub(crate) fn bind_keys(cx: &mut App) {
     let input = Some(CONTEXT);
     let multiline = Some("AdretInput && multiline");
+    let sending = Some("AdretInput && sending");
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, input),
         KeyBinding::new("shift-backspace", Backspace, input),
@@ -81,11 +87,17 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-home", SelectLineStart, input),
         KeyBinding::new("shift-end", SelectLineEnd, input),
         KeyBinding::new("enter", Submit, input),
-        KeyBinding::new("enter", NewLine, multiline),
+        // Submit lets the key go on, to the next binding too: this one must not match as well.
+        KeyBinding::new(
+            "enter",
+            NewLine,
+            Some("AdretInput && multiline && !sending"),
+        ),
         KeyBinding::new("up", Up, multiline),
         KeyBinding::new("down", Down, multiline),
         KeyBinding::new("shift-up", SelectUp, multiline),
         KeyBinding::new("shift-down", SelectDown, multiline),
+        KeyBinding::new("shift-enter", NewLine, sending),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
@@ -139,8 +151,48 @@ pub enum InputEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Line,
-    Area { rows: usize },
+    Area {
+        rows: usize,
+        max_rows: Option<usize>,
+    },
     Search,
+    Password {
+        is_revealed: bool,
+    },
+    Number,
+}
+
+/// What a number field accepts.
+#[derive(Debug, Clone, Copy)]
+struct NumberRules {
+    min: f64,
+    max: f64,
+    step: f64,
+}
+
+impl Default for NumberRules {
+    fn default() -> Self {
+        Self {
+            min: f64::NEG_INFINITY,
+            max: f64::INFINITY,
+            step: 1.,
+        }
+    }
+}
+
+impl NumberRules {
+    fn accepts(&self, value: f64) -> bool {
+        (self.min..=self.max).contains(&value)
+    }
+
+    /// The text once `steps` are added, with as many decimals as the most precise of the two.
+    fn stepped(&self, text: &str, steps: f64) -> String {
+        let decimals = |text: &str| text.split_once('.').map_or(0, |(_, end)| end.len());
+        let precision = decimals(text).max(decimals(&self.step.to_string()));
+        let start = text.parse().unwrap_or(0_f64);
+        let value = (start + self.step * steps).max(self.min).min(self.max);
+        format!("{value:.precision$}")
+    }
 }
 
 /// An editable text. Create it with `cx.new(|cx| TextInput::new("Title", cx))`.
@@ -151,12 +203,18 @@ pub struct TextInput {
     placeholder: SharedString,
     icon: Option<IconName>,
     shortcut: Option<KeyCaps>,
+    suffix: Option<SharedString>,
+    number: NumberRules,
     is_bare: bool,
+    is_on_glass: bool,
     is_disabled: bool,
     is_loading: bool,
     is_invalid: bool,
     is_selecting: bool,
-    scroll_x: Pixels,
+    sends_on_enter: bool,
+    /// The caret moved since the last frame, so the text must scroll to it.
+    follows_caret: bool,
+    scroll: Point<Pixels>,
     layout: Option<TextLayout>,
     focus_handle: FocusHandle,
 }
@@ -171,7 +229,34 @@ impl TextInput {
 
     /// Several lines, at least `rows` of them. Grows with its content.
     pub fn area(label: impl Into<SharedString>, rows: usize, cx: &mut Context<Self>) -> Self {
-        Self::with_kind(Kind::Area { rows: rows.max(1) }, label.into(), cx)
+        let kind = Kind::Area {
+            rows: rows.max(1),
+            max_rows: None,
+        };
+        Self::with_kind(kind, label.into(), cx)
+    }
+
+    /// The message of a [`crate::components::chat::Composer`]: it grows up to eight lines, Enter
+    /// sends it and Shift with Enter starts a line.
+    pub fn composer(label: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let label = label.into();
+        Self::area(label.clone(), 1, cx)
+            .placeholder(label)
+            .max_rows(8)
+            .submit_on_enter()
+            .bare()
+    }
+
+    /// A secret: hidden until the user asks to see it, and never copied while it is hidden.
+    pub fn password(label: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self::with_kind(Kind::Password { is_revealed: false }, label.into(), cx)
+    }
+
+    /// A number, with a point for the decimals. The up and down arrows change it by one step.
+    ///
+    /// Read it with [`TextInput::number_value`].
+    pub fn number(label: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self::with_kind(Kind::Number, label.into(), cx)
     }
 
     /// Filters what is on screen. Escape clears it.
@@ -190,12 +275,17 @@ impl TextInput {
             placeholder: SharedString::default(),
             icon: None,
             shortcut: None,
+            suffix: None,
+            number: NumberRules::default(),
             is_bare: false,
+            is_on_glass: false,
             is_disabled: false,
             is_loading: false,
             is_invalid: false,
             is_selecting: false,
-            scroll_x: Pixels::ZERO,
+            sends_on_enter: false,
+            follows_caret: true,
+            scroll: Point::default(),
             layout: None,
             focus_handle: cx.focus_handle().tab_stop(true),
         }
@@ -226,9 +316,57 @@ impl TextInput {
         self
     }
 
-    /// No outline, no padding and glass colours, for a field inside a floating surface.
+    /// What follows the text, such as the unit of a number.
     #[must_use]
-    pub(crate) fn bare(mut self) -> Self {
+    pub fn suffix(mut self, suffix: impl Into<SharedString>) -> Self {
+        self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// The smallest and largest numbers accepted by a number field. Another one marks the field as
+    /// invalid.
+    #[must_use]
+    pub fn range(mut self, min: f64, max: f64) -> Self {
+        self.number.min = min;
+        self.number.max = max.max(min);
+        self
+    }
+
+    /// What an arrow adds to a number field.
+    #[must_use]
+    pub fn step(mut self, step: f64) -> Self {
+        self.number.step = step;
+        self
+    }
+
+    /// Stop a text area from growing above this many rows: it scrolls instead.
+    #[must_use]
+    pub fn max_rows(mut self, rows: usize) -> Self {
+        if let Kind::Area { max_rows, .. } = &mut self.kind {
+            *max_rows = Some(rows);
+        }
+        self
+    }
+
+    /// In a text area, submit on Enter alone, and start a line with Shift and Enter.
+    #[must_use]
+    pub fn submit_on_enter(mut self) -> Self {
+        self.sends_on_enter = true;
+        self
+    }
+
+    /// For a field on a floating surface, such as a popover.
+    #[must_use]
+    pub fn on_glass(mut self) -> Self {
+        self.is_on_glass = true;
+        self
+    }
+
+    /// No outline and no padding, for a field inside a surface that already looks like one.
+    ///
+    /// The text style is the one of the parent.
+    #[must_use]
+    pub fn bare(mut self) -> Self {
         self.is_bare = true;
         self
     }
@@ -260,6 +398,34 @@ impl TextInput {
     /// Replace the text without emitting [`InputEvent::Changed`].
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.buffer.reset(text.into());
+        self.follows_caret = true;
+        cx.notify();
+    }
+
+    /// The number typed in a number field, when it is one and it is in the range.
+    #[must_use]
+    pub fn number_value(&self) -> Option<f64> {
+        let value = self.buffer.text().parse().ok()?;
+        self.number.accepts(value).then_some(value)
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.buffer.select(0..self.buffer.text().len());
+        self.follows_caret = true;
+        cx.notify();
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    pub(crate) fn set_on_glass(&mut self, on_glass: bool, cx: &mut Context<Self>) {
+        self.is_on_glass = on_glass;
         cx.notify();
     }
 
@@ -282,12 +448,72 @@ impl TextInput {
         matches!(self.kind, Kind::Area { .. })
     }
 
+    /// Whether bullets are drawn instead of the text.
+    fn is_hidden(&self) -> bool {
+        self.kind == Kind::Password { is_revealed: false }
+    }
+
+    /// What is drawn for the text.
+    fn shown_text(&self) -> SharedString {
+        let text = self.buffer.text();
+        if self.is_hidden() {
+            BULLET.repeat(text.graphemes(true).count()).into()
+        } else {
+            text.clone()
+        }
+    }
+
+    /// Where an offset of the text is in what is drawn.
+    fn to_shown(&self, offset: usize) -> usize {
+        if self.is_hidden() {
+            let before = &self.buffer.text()[..offset];
+            before.graphemes(true).count() * BULLET.len()
+        } else {
+            offset
+        }
+    }
+
+    /// The offset of the text under an offset of what is drawn.
+    fn offset_of_shown(&self, shown: usize) -> usize {
+        let text = self.buffer.text();
+        if self.is_hidden() {
+            text.grapheme_indices(true)
+                .nth(shown / BULLET.len())
+                .map_or(text.len(), |(offset, _)| offset)
+        } else {
+            shown
+        }
+    }
+
+    /// A hidden text is one word: the caret must not tell where its words start.
+    fn previous_word(&self) -> usize {
+        if self.is_hidden() {
+            0
+        } else {
+            self.buffer.previous_word(self.buffer.cursor())
+        }
+    }
+
+    fn next_word(&self) -> usize {
+        if self.is_hidden() {
+            self.buffer.text().len()
+        } else {
+            self.buffer.next_word(self.buffer.cursor())
+        }
+    }
+
+    fn has_wrong_number(&self) -> bool {
+        self.kind == Kind::Number && !self.buffer.text().is_empty() && self.number_value().is_none()
+    }
+
     fn moved(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.follows_caret = true;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.follows_caret = true;
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(InputEvent::Changed);
         cx.notify();
@@ -313,10 +539,15 @@ impl TextInput {
 
     fn sanitize(&self, text: &str) -> String {
         let text = text.replace("\r\n", "\n");
-        if self.is_multiline() {
-            text
-        } else {
-            text.replace('\n', " ")
+        match self.kind {
+            Kind::Area { .. } => text,
+            // The comma stays, and makes the field invalid: it separates the decimals in some
+            // languages and the thousands in others, so dropping it could change the number.
+            Kind::Number => text
+                .chars()
+                .filter(|character| matches!(character, '0'..='9' | '-' | '.' | ','))
+                .collect(),
+            Kind::Line | Kind::Search | Kind::Password { .. } => text.replace('\n', " "),
         }
     }
 
@@ -352,6 +583,9 @@ impl TextInput {
     }
 
     fn on_copy(&mut self, cx: &mut Context<Self>) {
+        if self.is_hidden() {
+            return;
+        }
         if let Some(text) = self.buffer.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
@@ -359,8 +593,27 @@ impl TextInput {
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
         self.layout.as_ref().map_or(0, |layout| {
-            layout.index(position - layout.bounds.origin + point(self.scroll_x, px(0.)))
+            self.offset_of_shown(layout.index(position - layout.bounds.origin + self.scroll))
         })
+    }
+
+    /// How far the text can scroll down.
+    fn max_scroll_y(&self) -> Pixels {
+        self.layout.as_ref().map_or(Pixels::ZERO, |layout| {
+            (layout.height() - layout.bounds.size.height).max(Pixels::ZERO)
+        })
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        let target = (self.scroll.y - delta)
+            .max(Pixels::ZERO)
+            .min(self.max_scroll_y());
+        if target != self.scroll.y {
+            self.scroll.y = target;
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn on_mouse_down(
@@ -378,7 +631,7 @@ impl TextInput {
                 self.is_selecting = true;
                 self.move_to(index, event.modifiers.shift, window, cx);
             }
-            2 => {
+            2 if !self.is_hidden() => {
                 self.buffer.select(self.buffer.word_at(index));
                 self.moved(window, cx);
             }
@@ -413,11 +666,53 @@ impl TextInput {
             self.clear(window, cx);
             cx.stop_propagation();
         }
+        let steps = match event.keystroke.key.as_str() {
+            "up" => 1.,
+            "down" => -1.,
+            _ => return,
+        };
+        if self.kind == Kind::Number && !self.is_disabled && !event.keystroke.modifiers.modified() {
+            cx.stop_propagation();
+            let text = self.number.stepped(self.buffer.text(), steps);
+            self.buffer
+                .replace(Some(0..self.buffer.text().len()), &text);
+            self.changed(window, cx);
+        }
+    }
+
+    fn reveal_button(&self, is_revealed: bool, cx: &mut Context<Self>) -> IconButton {
+        let labels = Labels::get(cx);
+        let label = if is_revealed {
+            labels.hide_password.clone()
+        } else {
+            labels.show_password.clone()
+        };
+        IconButton::new("reveal", IconName::Eye, label)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Small)
+            .toggled(is_revealed)
+            .when(self.is_on_glass, IconButton::on_glass)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.kind = Kind::Password {
+                    is_revealed: !is_revealed,
+                };
+                this.follows_caret = true;
+                cx.notify();
+            }))
     }
 
     fn trailing(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if self.is_loading {
             return Some(Loader::new().into_any_element());
+        }
+        if let Kind::Password { is_revealed } = self.kind
+            && !self.is_disabled
+        {
+            let reveal = self.reveal_button(is_revealed, cx);
+            return Some(div().mr(px(-6.)).child(reveal).into_any_element());
+        }
+        if let Some(suffix) = &self.suffix {
+            return Some(suffix.clone().into_any_element());
         }
         if self.kind == Kind::Search && !self.buffer.text().is_empty() && !self.is_disabled {
             let label = Labels::get(cx).clear.clone();
@@ -452,6 +747,10 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        // The platform may show or keep what it reads here.
+        if self.is_hidden() {
+            return None;
+        }
         let range = self.buffer.to_utf8(range);
         adjusted_range.replace(self.buffer.to_utf16(range.clone()));
         Some(self.buffer.text()[range].to_owned())
@@ -502,6 +801,11 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The platform types the character of Enter when no one stopped the key after Submit.
+        let is_enter = matches!(text, "\n" | "\r");
+        if is_enter && (self.sends_on_enter || !self.is_multiline()) {
+            return;
+        }
         let range = range.map(|range| self.buffer.to_utf8(range));
         let text = self.sanitize(text);
         self.buffer.replace(range, &text);
@@ -530,9 +834,9 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
         let range = self.buffer.to_utf8(range);
-        let origin = bounds.origin - point(self.scroll_x, px(0.));
-        let start = layout.position(range.start);
-        let end = layout.position(range.end);
+        let origin = bounds.origin - self.scroll;
+        let start = layout.position(self.to_shown(range.start));
+        let end = layout.position(self.to_shown(range.end));
         let width = if end.y == start.y {
             end.x - start.x
         } else {
@@ -557,31 +861,37 @@ impl Render for TextInput {
         let theme = cx.theme().clone();
         let is_focused = self.focus_handle.is_focused(window) && !self.is_disabled;
         let trailing = self.trailing(cx);
-        let ink = match (self.is_disabled, self.is_bare) {
-            (true, _) => theme.ink.disabled,
-            (false, true) => theme.glass.ink_high,
-            (false, false) => theme.ink.high,
+        let (ink, icon_ink, low_ink) = match (self.is_disabled, self.is_on_glass) {
+            (true, false) => (theme.ink.disabled, theme.ink.disabled, theme.ink.disabled),
+            (true, true) => {
+                let ink = theme.glass.ink_low.opacity(0.55);
+                (ink, ink, ink)
+            }
+            (false, true) => (
+                theme.glass.ink_high,
+                theme.glass.ink_mid,
+                theme.glass.ink_low,
+            ),
+            (false, false) => (theme.ink.high, theme.ink.mid, theme.ink.low),
         };
-        let icon_ink = if self.is_disabled {
-            theme.ink.disabled
-        } else {
-            theme.ink.mid
-        };
-        let context = if self.is_multiline() {
-            MULTILINE_CONTEXT
-        } else {
-            CONTEXT
+        let is_invalid = self.is_invalid || self.has_wrong_number();
+        let context = match (self.is_multiline(), self.sends_on_enter) {
+            (true, true) => SENDING_CONTEXT,
+            (true, false) => MULTILINE_CONTEXT,
+            (false, _) => CONTEXT,
         };
 
         div()
             .id("input")
-            .role(if self.is_multiline() {
-                Role::MultilineTextInput
-            } else {
-                Role::TextInput
+            .role(match self.kind {
+                Kind::Line => Role::TextInput,
+                Kind::Area { .. } => Role::MultilineTextInput,
+                Kind::Search => Role::SearchInput,
+                Kind::Password { .. } => Role::PasswordInput,
+                Kind::Number => Role::NumberInput,
             })
             .aria_label(self.label.clone())
-            .aria_value(self.buffer.text().clone())
+            .aria_value(self.shown_text())
             .when(!self.is_disabled, |input| {
                 input
                     .key_context(context)
@@ -609,12 +919,10 @@ impl Render for TextInput {
                 this.move_to(target, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &WordLeft, window, cx| {
-                let target = this.buffer.previous_word(this.buffer.cursor());
-                this.move_to(target, false, window, cx);
+                this.move_to(this.previous_word(), false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &WordRight, window, cx| {
-                let target = this.buffer.next_word(this.buffer.cursor());
-                this.move_to(target, false, window, cx);
+                this.move_to(this.next_word(), false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Up, window, cx| {
                 this.move_to(this.vertical_target(-1.), false, window, cx);
@@ -639,12 +947,10 @@ impl Render for TextInput {
                 this.move_to(target, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectWordLeft, window, cx| {
-                let target = this.buffer.previous_word(this.buffer.cursor());
-                this.move_to(target, true, window, cx);
+                this.move_to(this.previous_word(), true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectWordRight, window, cx| {
-                let target = this.buffer.next_word(this.buffer.cursor());
-                this.move_to(target, true, window, cx);
+                this.move_to(this.next_word(), true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
                 this.move_to(this.vertical_target(-1.), true, window, cx);
@@ -669,20 +975,18 @@ impl Render for TextInput {
                 this.erase_to(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &BackspaceWord, window, cx| {
-                let target = this.buffer.previous_word(this.buffer.cursor());
-                this.erase_to(target, window, cx);
+                this.erase_to(this.previous_word(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
                 let target = this.buffer.next_grapheme(this.buffer.cursor());
                 this.erase_to(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DeleteWord, window, cx| {
-                let target = this.buffer.next_word(this.buffer.cursor());
-                this.erase_to(target, window, cx);
+                this.erase_to(this.next_word(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.on_copy(cx)))
             .on_action(cx.listener(|this, _: &Cut, window, cx| {
-                if this.buffer.selected_text().is_some() {
+                if this.buffer.selected_text().is_some() && !this.is_hidden() {
                     this.on_copy(cx);
                     this.insert("", window, cx);
                 }
@@ -703,7 +1007,11 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewLine, window, cx| this.insert("\n", window, cx)))
-            .on_action(cx.listener(|_, _: &Submit, _, cx| {
+            .on_action(cx.listener(|this, _: &Submit, _, cx| {
+                // Enter then accepts the word that an input method is composing.
+                if this.buffer.marked().is_some() {
+                    return;
+                }
                 cx.emit(InputEvent::Submitted);
                 // A surface around the field may also listen to Enter.
                 cx.propagate();
@@ -712,37 +1020,46 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_scroll(cx.listener(Self::on_scroll))
             .flex()
             .items_center()
             .gap(space::S2)
             .w_full()
             .text_color(ink)
             .when(!self.is_bare, |input| {
-                let line = match (self.is_disabled, self.is_invalid, is_focused) {
-                    (true, _, _) => inner_line(theme.line.strong, px(1.)),
-                    (false, _, true) => inner_line(theme.focus.ring, px(2.)),
-                    (false, true, false) => inner_line(theme.state.danger.mark, px(2.)),
-                    (false, false, false) => inner_line(theme.line.control, px(1.)),
+                let (ring, rest) = if self.is_on_glass {
+                    (theme.glass.focus_ring, theme.glass.line_control)
+                } else {
+                    (theme.focus.ring, theme.line.control)
                 };
-                let hover_line = inner_line(theme.ink.mid, px(1.));
+                let line = match (self.is_disabled, is_invalid, is_focused) {
+                    (true, _, _) => inner_line(theme.line.strong, px(1.)),
+                    (false, _, true) => inner_line(ring, px(2.)),
+                    (false, true, false) => inner_line(theme.state.danger.mark, px(2.)),
+                    (false, false, false) => inner_line(rest, px(1.)),
+                };
+                let hover_line = inner_line(icon_ink, px(1.));
                 input
                     .text_body()
                     .px(space::S2)
                     .rounded(radius::CONTROL)
-                    .bg(if self.is_disabled {
-                        theme.surface.disabled
-                    } else {
-                        theme.surface.well
+                    .when(!self.is_on_glass, |input| {
+                        input.bg(if self.is_disabled {
+                            theme.surface.disabled
+                        } else {
+                            theme.surface.well
+                        })
                     })
                     .shadow(vec![line])
-                    .when(
-                        !self.is_disabled && !self.is_invalid && !is_focused,
-                        |input| input.hover(move |style| style.shadow(vec![hover_line])),
-                    )
+                    .when(!self.is_disabled && !is_invalid && !is_focused, |input| {
+                        input.hover(move |style| style.shadow(vec![hover_line]))
+                    })
             })
             .map(|input| match self.kind {
-                Kind::Area { .. } => input.items_start().py(px(6.)),
-                Kind::Line | Kind::Search => input.h(sizes::CONTROL),
+                Kind::Area { .. } => input
+                    .items_start()
+                    .when(!self.is_bare, |input| input.py(px(6.))),
+                _ => input.h(sizes::CONTROL),
             })
             .children(
                 self.icon
@@ -756,19 +1073,12 @@ impl Render for TextInput {
                     .overflow_hidden()
                     .child(TextElement {
                         input: cx.entity(),
-                        placeholder_color: if self.is_disabled {
-                            theme.ink.disabled
-                        } else if self.is_bare {
-                            theme.glass.ink_low
-                        } else {
-                            theme.ink.low
-                        },
+                        placeholder_color: low_ink,
                         accent: ink,
                     }),
             )
             .children(
-                trailing
-                    .map(|trailing| div().flex_none().text_color(theme.ink.low).child(trailing)),
+                trailing.map(|trailing| div().flex_none().text_color(low_ink).child(trailing)),
             )
     }
 }
@@ -853,7 +1163,7 @@ struct TextElement {
 
 struct TextPrepaint {
     layout: TextLayout,
-    scroll_x: Pixels,
+    scroll: Point<Pixels>,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
 }
@@ -929,7 +1239,7 @@ impl Element for TextElement {
         style.size.width = relative(1.).into();
         let line_height = window.line_height();
         let input = self.input.read(cx);
-        let Kind::Area { rows } = input.kind else {
+        let Kind::Area { rows, max_rows } = input.kind else {
             style.size.height = line_height.into();
             return (window.request_layout(style, [], cx), ());
         };
@@ -947,6 +1257,7 @@ impl Element for TextElement {
                     .map_or(line_height, |last| {
                         last.top + last.line.size(line_height).height
                     });
+                let height = max_rows.map_or(height, |rows| height.min(line_height * rows as f32));
                 size(
                     width.unwrap_or_default(),
                     height.max(line_height * rows as f32),
@@ -965,12 +1276,13 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let text = input.buffer.text().clone();
+        let text = input.shown_text();
+        let to_shown = |range: Range<usize>| input.to_shown(range.start)..input.to_shown(range.end);
         let wrap_width = input.is_multiline().then_some(bounds.size.width);
         let (text, color, marked) = if text.is_empty() {
             (input.placeholder.clone(), self.placeholder_color, None)
         } else {
-            (text, self.accent, input.buffer.marked())
+            (text, self.accent, input.buffer.marked().map(to_shown))
         };
         let style = window.text_style();
         let paragraphs = shape(text, color, marked, wrap_width, &style, window);
@@ -980,19 +1292,23 @@ impl Element for TextElement {
             paragraphs,
         };
 
-        let caret = layout.position(input.buffer.cursor());
-        let scroll_x = if input.is_multiline() {
-            Pixels::ZERO
+        let caret = layout.position(input.to_shown(input.buffer.cursor()));
+        let scroll = if input.is_multiline() {
+            let mut scroll = input.scroll.y;
+            if input.follows_caret {
+                scroll = scroll
+                    .min(caret.y)
+                    .max(caret.y + layout.line_height - bounds.size.height);
+            }
+            let max = (layout.height() - bounds.size.height).max(Pixels::ZERO);
+            point(px(0.), scroll.max(Pixels::ZERO).min(max))
         } else {
             let visible = bounds.size.width - CARET_WIDTH;
-            input
-                .scroll_x
-                .min(caret.x)
-                .max(caret.x - visible)
-                .max(Pixels::ZERO)
+            let scroll = input.scroll.x.min(caret.x).max(caret.x - visible);
+            point(scroll.max(Pixels::ZERO), px(0.))
         };
-        let origin = bounds.origin - point(scroll_x, px(0.));
-        let selection = input.buffer.selection();
+        let origin = bounds.origin - scroll;
+        let selection = to_shown(input.buffer.selection());
         let is_focused = input.focus_handle.is_focused(window);
         let selection = if selection.is_empty() || !is_focused {
             Vec::new()
@@ -1009,7 +1325,7 @@ impl Element for TextElement {
         });
         TextPrepaint {
             layout,
-            scroll_x,
+            scroll,
             selection,
             caret,
         }
@@ -1037,7 +1353,7 @@ impl Element for TextElement {
         for row in prepaint.selection.drain(..) {
             window.paint_quad(row);
         }
-        let origin = bounds.origin - point(prepaint.scroll_x, px(0.));
+        let origin = bounds.origin - prepaint.scroll;
         let line_height = prepaint.layout.line_height;
         for paragraph in &prepaint.layout.paragraphs {
             let origin = origin + point(px(0.), paragraph.top);
@@ -1050,14 +1366,15 @@ impl Element for TextElement {
             window.paint_quad(caret);
         }
 
-        let scroll_x = prepaint.scroll_x;
+        let scroll = prepaint.scroll;
         let layout = TextLayout {
             bounds,
             line_height,
             paragraphs: std::mem::take(&mut prepaint.layout.paragraphs),
         };
         self.input.update(cx, |input, _| {
-            input.scroll_x = scroll_x;
+            input.scroll = scroll;
+            input.follows_caret = false;
             // The placeholder is not editable text: a click on it goes to the start.
             input.layout = (!input.buffer.text().is_empty()).then_some(layout);
         });

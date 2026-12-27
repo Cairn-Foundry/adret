@@ -1,7 +1,8 @@
 //! The empty state and the skeleton.
 
 use gpui::{
-    App, Div, IntoElement, RenderOnce, Role, SharedString, Window, div, prelude::*, px, relative,
+    App, Div, IntoElement, Length, Pixels, RenderOnce, Role, SharedString, Window, div, prelude::*,
+    px, relative,
 };
 
 use crate::{
@@ -89,6 +90,58 @@ pub(crate) fn skeleton_lines(widths: &[f32], theme: &Theme) -> Div {
                 .rounded(radius::MARK)
                 .bg(color)
         }))
+}
+
+enum SkeletonShape {
+    Block(Length, Pixels),
+    Circle(Pixels),
+    Text(usize),
+}
+
+/// One shape of a content to come, to compose the outline of a card or a page.
+///
+/// Say what is loading once, on the element that contains the shapes.
+#[derive(IntoElement)]
+pub struct Skeleton(SkeletonShape);
+
+impl Skeleton {
+    /// `width` is a length, or a share of the parent such as `relative(0.5)`.
+    pub fn block(width: impl Into<Length>, height: Pixels) -> Self {
+        Self(SkeletonShape::Block(width.into(), height))
+    }
+
+    #[must_use]
+    pub fn circle(size: Pixels) -> Self {
+        Self(SkeletonShape::Circle(size))
+    }
+
+    /// A paragraph, whose last line is shorter.
+    #[must_use]
+    pub fn text(lines: usize) -> Self {
+        Self(SkeletonShape::Text(lines))
+    }
+}
+
+impl RenderOnce for Skeleton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let color = theme.surface.raised_pressed;
+        match self.0 {
+            SkeletonShape::Block(width, height) => div()
+                .flex_none()
+                .w(width)
+                .h(height)
+                .rounded(radius::MARK)
+                .bg(color),
+            SkeletonShape::Circle(size) => div().flex_none().size(size).rounded_full().bg(color),
+            SkeletonShape::Text(lines) => {
+                let widths: Vec<f32> = (1..=lines)
+                    .map(|line| if line == lines { 0.6 } else { 1. })
+                    .collect();
+                skeleton_lines(&widths, theme)
+            }
+        }
+    }
 }
 
 /// The shape of the rows to come. Still: no sweep and no pulse.

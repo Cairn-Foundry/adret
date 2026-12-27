@@ -49,4 +49,6 @@ pub mod motion {
     pub const BEAT: Duration = Duration::from_millis(1200);
     pub const TOOLTIP_DELAY: Duration = Duration::from_millis(400);
     pub const TOAST: Duration = Duration::from_secs(6);
+    /// How long a button says that it did its work.
+    pub const CONFIRMATION: Duration = Duration::from_millis(1500);
 }

@@ -1,5 +1,7 @@
 //! Drives the components from the keyboard, as an application would receive it.
 
+mod support;
+
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -7,50 +9,17 @@ use std::{
 
 use adret::prelude::*;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, KeyUpEvent, Keystroke,
-    OperatingSystem, Render, TestAppContext, VisualTestContext, Window, div, prelude::*,
+    AnyElement, App, AppContext, Entity, IntoElement, TestAppContext, VisualTestContext, Window,
+    div, prelude::*,
 };
-
-type View = Box<dyn Fn(&mut Window, &mut App) -> AnyElement>;
-
-struct Host(View);
-
-impl Render for Host {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Shell::new((self.0)(window, cx))
-    }
-}
-
-/// What the components reported, in order.
-#[derive(Clone, Default)]
-struct Log(Rc<RefCell<Vec<String>>>);
-
-impl Log {
-    fn push(&self, entry: impl Into<String>) {
-        self.0.borrow_mut().push(entry.into());
-    }
-
-    fn take(&self) -> Vec<String> {
-        self.0.take()
-    }
-}
+use support::{Log, init, press, show};
 
 fn open(
     cx: &mut TestAppContext,
     view: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
 ) -> &mut VisualTestContext {
-    cx.update(|cx| adret::init(cx, Config::new()))
-        .expect("the fonts load");
-    cx.add_window_view(|_, _| Host(Box::new(view))).1
-}
-
-/// Press and release each key: a button answers to the release.
-fn press(cx: &mut VisualTestContext, keys: &str) {
-    for key in keys.split(' ') {
-        cx.simulate_keystrokes(key);
-        let keystroke = Keystroke::parse_with_os(key, OperatingSystem::Mac).expect("a valid key");
-        cx.simulate_event(KeyUpEvent { keystroke });
-    }
+    init(cx);
+    show(cx, view)
 }
 
 fn button(name: &'static str, log: &Log) -> Button {
