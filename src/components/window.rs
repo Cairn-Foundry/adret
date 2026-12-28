@@ -1,5 +1,7 @@
 //! The title bar and the status bar, and the shell that lays out a window.
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Decorations, Div, ElementId, Entity,
     FocusHandle, IntoElement, MouseButton, Pixels, RenderOnce, ResizeEdge, Role, SharedString,
@@ -12,6 +14,7 @@ use crate::{
     components::{
         ClickHandler,
         button::{ButtonSize, ButtonVariant, IconButton},
+        dialog::CloseHandler,
         key_caps::KeyCaps,
         navigation::{Sidebar, Tabs},
         toast::ToastStack,
@@ -52,6 +55,7 @@ pub struct TitleBar {
     start: Vec<AnyElement>,
     center: Option<AnyElement>,
     end: Vec<AnyElement>,
+    on_close: Option<CloseHandler>,
 }
 
 impl TitleBar {
@@ -62,7 +66,18 @@ impl TitleBar {
             start: Vec::new(),
             center: None,
             end: Vec::new(),
+            on_close: None,
         }
+    }
+
+    /// Replaces what the close button does, for a window that is hidden rather than destroyed.
+    ///
+    /// Only the button drawn by the title bar calls it, on Windows and Linux. The system asks
+    /// through [`Window::on_window_should_close`]: give both the same behaviour.
+    #[must_use]
+    pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(handler));
+        self
     }
 
     /// The mark and the name of the application, above the sidebar.
@@ -114,17 +129,21 @@ fn window_button(
     icon: IconName,
     label: SharedString,
     area: WindowControlArea,
-    action: fn(&mut Window),
+    action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div().occlude().window_control_area(area).child(
         IconButton::new(id, icon, label)
             .size(ButtonSize::Small)
             .on_glass()
-            .on_click(move |_, window, _| action(window)),
+            .on_click(move |_, window, cx| action(window, cx)),
     )
 }
 
-fn window_buttons(window: &Window, cx: &App) -> impl IntoElement + use<> {
+fn window_buttons(
+    on_close: Option<CloseHandler>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let supported = window.window_controls();
     let labels = Labels::get(cx);
     div()
@@ -139,7 +158,7 @@ fn window_buttons(window: &Window, cx: &App) -> impl IntoElement + use<> {
                 IconName::Minus,
                 labels.minimize.clone(),
                 WindowControlArea::Min,
-                |window| window.minimize_window(),
+                |window, _| window.minimize_window(),
             ))
         })
         .when(supported.maximize, |buttons| {
@@ -148,7 +167,7 @@ fn window_buttons(window: &Window, cx: &App) -> impl IntoElement + use<> {
                 IconName::Stop,
                 labels.maximize.clone(),
                 WindowControlArea::Max,
-                |window| window.zoom_window(),
+                |window, _| window.zoom_window(),
             ))
         })
         .child(window_button(
@@ -156,7 +175,10 @@ fn window_buttons(window: &Window, cx: &App) -> impl IntoElement + use<> {
             IconName::Close,
             labels.close.clone(),
             WindowControlArea::Close,
-            Window::remove_window,
+            move |window, cx| match &on_close {
+                Some(on_close) => on_close(window, cx),
+                None => window.remove_window(),
+            },
         ))
 }
 
@@ -241,7 +263,7 @@ impl RenderOnce for TitleBar {
             )
             .children(self.end.into_iter().map(control))
             .when(draws_window_buttons(window), |bar| {
-                bar.child(window_buttons(window, cx))
+                bar.child(window_buttons(self.on_close, window, cx))
             })
     }
 }

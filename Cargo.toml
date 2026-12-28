@@ -2,7 +2,7 @@
 name = "adret"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.101"
+rust-version = "1.100"
 description = "Adret design system for GPUI: tokens, light, icons and components"
 license = "MPL-2.0"
 publish = false

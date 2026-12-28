@@ -53,9 +53,9 @@ pub(crate) const FOCUS_CONTEXT: &str = "Adret";
 ///
 /// # Errors
 ///
-/// Fails when the platform rejects a font file.
+/// Fails when the platform rejects a font file. The rest is ready even then: an application can
+/// report the error and go on with the fonts of the system.
 pub fn init(cx: &mut App, config: Config) -> Result<()> {
-    config.fonts.load(cx)?;
     cx.set_global(config.labels);
     cx.set_global(config.colors);
     cx.set_global(config.week_start);
@@ -65,5 +65,5 @@ pub fn init(cx: &mut App, config: Config) -> Result<()> {
         KeyBinding::new("shift-tab", FocusPrevious, Some(FOCUS_CONTEXT)),
     ]);
     components::text_input::bind_keys(cx);
-    Ok(())
+    config.fonts.load(cx)
 }

@@ -52,6 +52,7 @@ impl Render for Tooltip {
         div()
             .flex()
             .flex_col()
+            .max_w(px(320.))
             .px(space::S2)
             .text_note()
             .floating(theme)
@@ -61,9 +62,8 @@ impl Render for Tooltip {
                     .flex()
                     .items_center()
                     .gap(space::S2)
-                    .h(px(26.))
-                    .whitespace_nowrap()
-                    .child(self.label.clone())
+                    .py(px(5.))
+                    .child(div().min_w_0().child(self.label.clone()))
                     .children(self.keys.clone()),
             )
             .children(self.description.clone().map(|description| {
